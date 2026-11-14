@@ -82,7 +82,61 @@ var (
 	ErrFormat = errors.New("nip49: malformed ncryptsec")
 	// ErrDecrypt is a wrong password or a tampered ncryptsec.
 	ErrDecrypt = errors.New("nip49: decryption failed (bad password?)")
+	// ErrUnsupportedVersion is an ncryptsec whose version byte is not
+	// Version; it also matches ErrFormat.
+	ErrUnsupportedVersion = errors.New("nip49: unsupported ncryptsec version")
 )
+
+// versionError is an unsupported version: ErrUnsupportedVersion, and
+// ErrFormat as before ErrUnsupportedVersion existed.
+type versionError struct{ version byte }
+
+func (e versionError) Error() string {
+	return fmt.Sprintf("%v %d", ErrUnsupportedVersion, e.version)
+}
+
+func (e versionError) Is(target error) bool {
+	return target == ErrUnsupportedVersion || target == ErrFormat
+}
+
+// Params are what an ncryptsec says about itself, readable without the
+// password.
+type Params struct {
+	Version     byte
+	LogN        uint8
+	KeySecurity KeySecurity
+}
+
+// Parse checks an ncryptsec's structure without running scrypt: the bech32
+// encoding and prefix, the version (ErrUnsupportedVersion), the 91-byte
+// layout, the scrypt cost (ErrInvalidLogN, and ErrLogNTooHigh above
+// WithMaxLogN's cap, DefaultMaxLogN unless set) and the key security byte.
+// A string Parse accepts may still not open: only the password proves the
+// ciphertext.
+func Parse(ncryptsec string, opts ...DecryptOption) (Params, error) {
+	cfg := decryptConfig{maxLogN: DefaultMaxLogN}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	data, err := decode(ncryptsec)
+	if err != nil {
+		return Params{}, err
+	}
+	if len(data) != encodedSize {
+		return Params{}, fmt.Errorf("%w: %d bytes, want %d", ErrFormat, len(data), encodedSize)
+	}
+	p := Params{Version: data[0], LogN: data[1], KeySecurity: KeySecurity(data[2+saltSize+nonceSize])}
+	if p.LogN > cfg.maxLogN {
+		return Params{}, fmt.Errorf("%w: %d > %d", ErrLogNTooHigh, p.LogN, cfg.maxLogN)
+	}
+	if err := checkLogN(p.LogN); err != nil {
+		return Params{}, err
+	}
+	if !p.KeySecurity.Valid() {
+		return Params{}, ErrInvalidKeySecurity
+	}
+	return p, nil
+}
 
 // EncryptKey encrypts a 32-byte secret key under password with scrypt cost
 // 2^logN and key security byte ksb, returning an ncryptsec. The password is
@@ -213,8 +267,11 @@ func decode(ncryptsec string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrFormat, err)
 	}
-	if len(data) < 2 || data[0] != Version {
-		return nil, fmt.Errorf("%w: unsupported version", ErrFormat)
+	if len(data) < 2 {
+		return nil, fmt.Errorf("%w: %d bytes", ErrFormat, len(data))
+	}
+	if data[0] != Version {
+		return nil, versionError{data[0]}
 	}
 	return data, nil
 }
