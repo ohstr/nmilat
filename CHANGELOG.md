@@ -8,6 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `utils.NormalizeRelayURL` and `SameRelayURL`, so a client canonicalizes relay URLs without importing the relay engine. The form is RFC 3986's, as NIP-66 uses: lowercase scheme and host, no default port, an empty path as `/`; `relay.NormalizeRelayURL` now calls it.
 - Adds an event-level `nip98` for requests that are not an `*http.Request` (gRPC calls, signed proofs): `Request`, `NewEvent` and `SignEvent` build a deterministic kind 27235 event (an explicit `created_at`, extra tags, no salt), `VerifyEvent` and `VerifyEventAnyPubkey` run `Verify`'s checks on it, and `EncodeEvent`/`DecodeEvent`, `AuthHeader`/`ParseAuthHeader` and `PayloadHash` carry it. `SignEvent` refuses a signer that returns another event (`ErrSigner`).
 - Adds `nip59.WithNow` (the clock a seal's and a wrap's `created_at` are randomized back from, now taken by `Wrap`, `WrapWithKey`, `Seal` and `WrapSeal`) and `RandomizedCreatedAtFrom`. Adds `ErrBadWrap`, `ErrBadSeal` and `ErrBadRumor`, which name the layer an unwrap failed at and also match `ErrNotWrap`; `Unwrap` and `ParseRumor` now return them and `ErrRumorAuthor`.
 - Adds `nip49.EncryptKey` and `DecryptKey`, which take and return the secret key as bytes the caller can zero, with the scrypt cost and `KeySecurity` byte chosen by the caller.
@@ -1027,6 +1028,7 @@ privacy and performance fixes.
 
 ### Fixed
 
+- Fixes `relay.NormalizeRelayURL` dropping the brackets of an IPv6 host, which gave a URL no client could dial.
 - Fixes `nip49` writing ncryptsecs no other client opens: it now follows NIP-49 (the key security byte as associated data, the password normalized to NFKC) and passes the spec's test vector. Decoding refuses a `log_n` above `DefaultMaxLogN` (22, adjustable with `WithMaxLogN`) before running scrypt; the deprecated `Decrypt` still opens the old layout.
 - Fixes `SubscriptionFilter.Match` matching a `#x` filter against every tag value: it now looks only at the first value, as NIP-01 and the relay's tag index do, so a relay hint or marker no longer matches. A key with a nil or empty list matches nothing and marshals as `[]`, never `null`.
 - Fixes `nip01.Event` marshalling nil `Tags` as `"tags":null`, which relays may refuse: it now writes `[]`, as NIP-01 defines tags as an array. Ids are unchanged.
