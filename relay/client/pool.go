@@ -76,6 +76,11 @@ type relayState struct {
 // Pool keeps one subscribed connection per relay, reconnecting with
 // backoff (1s doubling to 30s) and re-subscribing after each reconnect.
 // Safe for concurrent use.
+//
+// Pool serves one filter. SharedPool is the general pool: many
+// subscriptions and publications sharing each relay's connection, resumed
+// from since after a reconnect, delivered in order, with publish outcomes,
+// on-demand AUTH and per-relay health.
 type Pool struct {
 	cfg  PoolConfig
 	seen *idSet

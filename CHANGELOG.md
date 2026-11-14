@@ -8,6 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `relay/client.SharedPool`: one connection per relay shared by every `Publish`, `Subscribe` and `Fetch`, reconnecting with backoff and jitter. Subscriptions resume from the newest event less an `Overlap` after a reconnect, deliver each relay's events in order and once by id, and wait for a slow reader rather than drop; publications return a `PublishOutcome` per relay, AUTH is answered on demand through a `keys.Signer`, `Accept` admits events, and `Health` reports each relay's state and counters.
 - Adds `nip42.SignAuthEvent` (the AUTH answer signed through a `keys.Signer` at the caller's clock), `ValidateAuthEventAt` (an explicit now) and `VerifyAuthEvent` (tags, window, id and signature; returns the pubkey).
 - Adds `nip46.NewRequestEventWith`, `NewResponseEventWith`, `NewErrorResponseEventWith`, `ParseRequestEventWith` and `ParseResponseEventWith`: NIP-46 events encrypted, signed and opened through a `Key` instead of a hex private key.
 - Adds `keys`: `Signer` and `Sealer`, the key object nmilat's signing and encrypting APIs take, and `Secret`, an in-memory `Sealer` built from bytes that `Zero` wipes. `nip46.Signer`, `nip46.Key`, `nip46.MessageKeyer` and `relay/client.Signer` are now aliases of them, and `nip46.LocalKey` is built on `Secret`.

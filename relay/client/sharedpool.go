@@ -1,0 +1,1137 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/ohstr/nmilat/keys"
+	"github.com/ohstr/nmilat/nip01"
+	"github.com/ohstr/nmilat/nip42"
+	"github.com/ohstr/nmilat/utils"
+	"github.com/ohstr/nmilat/wire"
+)
+
+// Defaults of SharedPoolConfig.
+const (
+	DefaultPoolDialTimeout    = 10 * time.Second
+	DefaultPoolPublishTimeout = 10 * time.Second
+	DefaultPoolReconnectBase  = time.Second
+	DefaultPoolReconnectMax   = 5 * time.Minute
+	DefaultSubscriptionBuffer = 256
+)
+
+// ErrPoolClosed is returned once a SharedPool is closed.
+var ErrPoolClosed = errors.New("client: pool closed")
+
+// SharedPoolConfig configures a SharedPool. The zero value works: no
+// authentication, system TLS roots, the defaults above.
+type SharedPoolConfig struct {
+	// Auth answers a relay's NIP-42 challenge. By default only on demand:
+	// when the relay refuses a publication or closes a subscription with
+	// "auth-required:", the pool authenticates and tries once more on that
+	// connection. Nil never authenticates.
+	Auth keys.Signer
+	// AuthOnChallenge also answers every challenge as soon as it arrives.
+	AuthOnChallenge bool
+
+	// Accept admits a received event before it is delivered; one it refuses
+	// counts as Invalid in the relay's health and is dropped. Nil checks the
+	// id and signature (nip01 Verify without proof of work). An application
+	// that reads unsigned events (SNP-01 notes) supplies its own check.
+	Accept func(*nip01.Event) error
+
+	// Connection is the base configuration of every connection: TLS
+	// roots, handshake headers, a dialer, ping and write timeouts. Its
+	// Signer and SigningKeyHex are ignored (see Auth), and HandshakeTimeout
+	// is DialTimeout. It is not modified.
+	Connection *ConnectionConfig
+	// DialTimeout bounds one connection attempt (TCP, TLS and WebSocket
+	// handshake). Zero is DefaultPoolDialTimeout.
+	DialTimeout time.Duration
+	// PublishTimeout bounds one publication to one relay: waiting for the
+	// connection, authenticating and the relay's OK. Zero is
+	// DefaultPoolPublishTimeout.
+	PublishTimeout time.Duration
+	// ReconnectBase and ReconnectMax bound the wait between attempts: it
+	// doubles from the base with each failure in a row, up to the max, and
+	// is spread by Jitter.
+	ReconnectBase, ReconnectMax time.Duration
+	// Jitter returns a number in [0, 1); nil uses math/rand. The wait is
+	// scaled into [d/2, d).
+	Jitter func() float64
+	// Now is the clock of health timestamps and AUTH events; nil is
+	// time.Now.
+	Now func() time.Time
+	// SubscriptionBuffer is how many events a subscription holds before
+	// the relays delivering to it wait for its reader. Zero is
+	// DefaultSubscriptionBuffer.
+	SubscriptionBuffer int
+
+	// OnConnect and OnDisconnect report connection changes, on the
+	// relay's own goroutine: keep them short. failures counts the failed
+	// attempts in a row (0 when a live connection ended).
+	OnConnect    func(relay string)
+	OnDisconnect func(relay string, err error, failures int)
+	// Logf receives diagnostic messages.
+	Logf func(format string, args ...any)
+}
+
+// PublishOutcome is how a relay answered a publication.
+type PublishOutcome uint8
+
+const (
+	// Published: the relay stored the event (OK true).
+	Published PublishOutcome = iota + 1
+	// Duplicate: the relay had the event already ("duplicate:"), a success.
+	Duplicate
+	// Refused: the relay refused the event for good ("invalid:",
+	// "blocked:", "pow:", "restricted:", "mute:"), or the URL is not a
+	// relay's; publishing it again would be refused again.
+	Refused
+	// Failed: no answer that settles it (not connected, timed out,
+	// connection lost, "rate-limited:", "error:", "auth-required:" without
+	// a successful AUTH, or a refusal with no known prefix). Publishing
+	// again later may succeed.
+	Failed
+)
+
+// String names the outcome.
+func (o PublishOutcome) String() string {
+	switch o {
+	case Published:
+		return "published"
+	case Duplicate:
+		return "duplicate"
+	case Refused:
+		return "refused"
+	case Failed:
+		return "failed"
+	}
+	return "unknown"
+}
+
+// Stored reports whether the relay holds the event after the answer.
+func (o PublishOutcome) Stored() bool { return o == Published || o == Duplicate }
+
+// PublishResult is one relay's answer to a publication.
+type PublishResult struct {
+	// Relay is the normalized URL (utils.NormalizeRelayURL), or the URL as
+	// given when it is not a relay's.
+	Relay   string
+	Outcome PublishOutcome
+	// Reason is the relay's OK message, or what made the publication fail.
+	Reason string
+	// RTT is from sending the event to the relay's answer; zero without one.
+	RTT time.Duration
+}
+
+// SubscribeRequest is what a subscription asks of its relays.
+type SubscribeRequest struct {
+	Relays []string
+	// Filters select the events (at least one). Their Since is where the
+	// subscription starts; zero is everything the relays keep.
+	Filters []nip01.SubscriptionFilter
+	// Overlap is how far before the newest event delivered a resumed REQ
+	// starts again, for events dated in the past (NIP-59 gift wraps are up
+	// to two days back). The repeats it brings are dropped by id.
+	Overlap time.Duration
+}
+
+// RelayEvent is an event and the relay it came from.
+type RelayEvent struct {
+	Relay string
+	Event *nip01.Event
+}
+
+// RelayHealth is one relay's state as a SharedPool sees it.
+type RelayHealth struct {
+	URL       string
+	Connected bool
+	// Since is when the relay last connected or disconnected; zero before
+	// the first attempt ended.
+	Since time.Time
+	// Failures counts the connection attempts that failed in a row.
+	Failures  int
+	LastError string
+	// Challenged reports that the relay sent a NIP-42 challenge on the
+	// current connection; Authenticated that the pool answered it and the
+	// relay accepted.
+	Challenged    bool
+	Authenticated bool
+	// RTT is the round trip of the last answered publication.
+	RTT       time.Duration
+	Published uint64 // events the relay stored or had already
+	Refused   uint64 // events the relay refused for good
+	Failed    uint64 // publications without a settling answer
+	Received  uint64 // events delivered to subscriptions
+	Invalid   uint64 // events dropped: not matching the filter, or refused by Accept
+}
+
+// SharedPool keeps one connection per relay, shared by every publication
+// and subscription that names it, reconnecting with exponential backoff and
+// jitter. It is safe for concurrent use.
+//
+// Subscriptions survive reconnections: each new connection resumes them
+// from the newest event delivered, less their Overlap. Their events are
+// checked (Accept), deduplicated by id across relays and reconnections, and
+// delivered in the order each relay sent them: one goroutine reads each
+// relay, and it waits for a subscription whose buffer is full rather than
+// drop an event, so a slow reader slows its relays (backpressure) and never
+// loses events. Publications wait for the relay's OK and are classified
+// (PublishOutcome); a relay's open subscriptions are sent before any
+// publication on a new connection, so an ephemeral answer to a request
+// (NIP-46, NIP-47) is not missed.
+type SharedPool struct {
+	cfg    SharedPoolConfig
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+	subSeq atomic.Uint64
+
+	mu     sync.Mutex
+	relays map[string]*poolRelay
+	subs   map[*Subscription]struct{}
+	closed bool
+}
+
+// NewSharedPool returns a pool; it connects to relays as they are first
+// used.
+func NewSharedPool(cfg SharedPoolConfig) *SharedPool {
+	if cfg.DialTimeout <= 0 {
+		cfg.DialTimeout = DefaultPoolDialTimeout
+	}
+	if cfg.PublishTimeout <= 0 {
+		cfg.PublishTimeout = DefaultPoolPublishTimeout
+	}
+	if cfg.ReconnectBase <= 0 {
+		cfg.ReconnectBase = DefaultPoolReconnectBase
+	}
+	if cfg.ReconnectMax < cfg.ReconnectBase {
+		cfg.ReconnectMax = max(DefaultPoolReconnectMax, cfg.ReconnectBase)
+	}
+	if cfg.Jitter == nil {
+		cfg.Jitter = rand.Float64 // #nosec G404 -- spreading reconnections needs no secrecy
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.SubscriptionBuffer <= 0 {
+		cfg.SubscriptionBuffer = DefaultSubscriptionBuffer
+	}
+	if cfg.Accept == nil {
+		cfg.Accept = func(ev *nip01.Event) error { return ev.Verify(nip01.WithoutPowCheck()) }
+	}
+	if cfg.Logf == nil {
+		cfg.Logf = func(string, ...any) {}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &SharedPool{cfg: cfg, ctx: ctx, cancel: cancel, relays: map[string]*poolRelay{}, subs: map[*Subscription]struct{}{}}
+}
+
+// Close ends every subscription and connection and waits for them.
+func (p *SharedPool) Close() {
+	p.mu.Lock()
+	p.closed = true
+	subs := make([]*Subscription, 0, len(p.subs))
+	for s := range p.subs {
+		subs = append(subs, s)
+	}
+	p.mu.Unlock()
+	for _, s := range subs {
+		s.Close()
+	}
+	p.cancel()
+	p.wg.Wait()
+}
+
+// relay returns the relay of a normalized URL, starting its connection.
+func (p *SharedPool) relay(u string) (*poolRelay, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, ErrPoolClosed
+	}
+	if r, ok := p.relays[u]; ok {
+		return r, nil
+	}
+	r := &poolRelay{p: p, url: u, upCh: make(chan struct{}), waiters: map[string][]chan okAnswer{}, subs: map[string]*Subscription{}}
+	r.health.URL = u
+	p.relays[u] = r
+	p.wg.Go(func() { r.run(p.ctx) })
+	return r, nil
+}
+
+// normalizeRelays normalizes relay URLs, keeping the first of repeats, and
+// returns the ones that are not relay URLs apart.
+func normalizeRelays(relays []string) (good, bad []string) {
+	for _, raw := range relays {
+		u, err := utils.NormalizeRelayURL(raw)
+		switch {
+		case err != nil:
+			bad = append(bad, raw)
+		case !slices.Contains(good, u):
+			good = append(good, u)
+		}
+	}
+	return good, bad
+}
+
+// Publish sends ev to each relay at once and returns one result per
+// distinct relay, in the order of first appearance. It returns when every
+// relay answered or failed, or ctx ended (the relays still waiting then
+// fail).
+func (p *SharedPool) Publish(ctx context.Context, relays []string, ev *nip01.Event) []PublishResult {
+	var (
+		out   []PublishResult
+		conns []*poolRelay // parallel to out; nil where nothing is sent
+	)
+	for _, raw := range relays {
+		u, err := utils.NormalizeRelayURL(raw)
+		if err != nil {
+			u = raw
+		}
+		if slices.ContainsFunc(out, func(r PublishResult) bool { return r.Relay == u }) {
+			continue
+		}
+		if err != nil {
+			out, conns = append(out, PublishResult{Relay: u, Outcome: Refused, Reason: "not a relay URL"}), append(conns, nil)
+			continue
+		}
+		r, err := p.relay(u)
+		if err != nil {
+			out, conns = append(out, PublishResult{Relay: u, Outcome: Failed, Reason: err.Error()}), append(conns, nil)
+			continue
+		}
+		out, conns = append(out, PublishResult{Relay: u}), append(conns, r)
+	}
+	var wg sync.WaitGroup
+	for i, r := range conns {
+		if r != nil {
+			wg.Go(func() { out[i] = r.publish(ctx, ev) })
+		}
+	}
+	wg.Wait()
+	return out
+}
+
+// Authenticate answers relay's current NIP-42 challenge with Auth, once per
+// connection, waiting up to PublishTimeout for the connection.
+func (p *SharedPool) Authenticate(ctx context.Context, relay string) error {
+	if p.cfg.Auth == nil {
+		return errors.New("client: pool has no Auth signer")
+	}
+	u, err := utils.NormalizeRelayURL(relay)
+	if err != nil {
+		return err
+	}
+	r, err := p.relay(u)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, p.cfg.PublishTimeout)
+	defer cancel()
+	return r.authenticate(ctx)
+}
+
+// Health returns every relay the pool knows, sorted by URL.
+func (p *SharedPool) Health() []RelayHealth {
+	p.mu.Lock()
+	rs := make([]*poolRelay, 0, len(p.relays))
+	for _, r := range p.relays {
+		rs = append(rs, r)
+	}
+	p.mu.Unlock()
+	out := make([]RelayHealth, 0, len(rs))
+	for _, r := range rs {
+		r.mu.Lock()
+		out = append(out, r.health)
+		r.mu.Unlock()
+	}
+	slices.SortFunc(out, func(a, b RelayHealth) int { return strings.Compare(a.URL, b.URL) })
+	return out
+}
+
+// okAnswer is a relay's OK, or the end of the connection it was awaited on.
+type okAnswer struct {
+	ok     bool
+	reason string
+	lost   bool
+}
+
+// poolRelay is one relay's connection and the state riding on it.
+type poolRelay struct {
+	p   *SharedPool
+	url string
+
+	authMu sync.Mutex // one authentication at a time
+
+	mu        sync.Mutex
+	conn      *Connection // nil while disconnected
+	gen       uint64      // connection number
+	ready     bool        // conn carries the open subscriptions' REQs
+	upCh      chan struct{}
+	challenge string
+	authed    bool
+	waiters   map[string][]chan okAnswer // by event id (EVENT and AUTH)
+	subs      map[string]*Subscription   // by subscription id
+	health    RelayHealth
+}
+
+func (r *poolRelay) dialConfig() *ConnectionConfig {
+	var cfg ConnectionConfig
+	if base := r.p.cfg.Connection; base != nil {
+		cfg = *base
+	}
+	cfg.Signer, cfg.SigningKeyHex = nil, ""
+	cfg.HandshakeTimeout = r.p.cfg.DialTimeout
+	return &cfg
+}
+
+// delay is the wait before the next attempt after failures in a row.
+func (r *poolRelay) delay(failures int) time.Duration {
+	cfg := &r.p.cfg
+	d := cfg.ReconnectBase
+	for i := 1; i < failures && d < cfg.ReconnectMax; i++ {
+		d *= 2
+	}
+	d = min(d, cfg.ReconnectMax)
+	return d/2 + time.Duration(cfg.Jitter()*float64(d/2))
+}
+
+// run keeps the relay connected until ctx ends.
+func (r *poolRelay) run(ctx context.Context) {
+	u, err := url.Parse(r.url)
+	if err != nil { // a normalized URL always parses
+		return
+	}
+	failures := 0
+	for ctx.Err() == nil {
+		conn, err := NewConnection(ctx, u, r.dialConfig())
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			failures++
+			r.down(err, failures)
+			if !sleepCtx(ctx, r.delay(failures)) {
+				return
+			}
+			continue
+		}
+		failures = 0
+		r.up(conn)
+		err = r.read(ctx, conn)
+		conn.Close()
+		r.down(err, 0)
+		if !sleepCtx(ctx, r.delay(1)) {
+			return
+		}
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// up installs a new connection and sends the open subscriptions on it,
+// then lets publications through: a relay reads one connection's messages
+// in order, so an event published after a subscription opened reaches the
+// relay after its REQ.
+func (r *poolRelay) up(conn *Connection) {
+	r.mu.Lock()
+	r.conn = conn
+	r.gen++
+	gen := r.gen
+	r.challenge, r.authed = "", false
+	r.health.Connected = true
+	r.health.Since = r.p.cfg.Now()
+	r.health.Failures = 0
+	r.health.LastError = ""
+	r.health.Challenged, r.health.Authenticated = false, false
+	subs := make([]*Subscription, 0, len(r.subs))
+	for _, s := range r.subs {
+		subs = append(subs, s)
+	}
+	r.mu.Unlock()
+	for _, s := range subs {
+		s.resetAuthRetry(r.url)
+		r.req(s)
+	}
+	r.mu.Lock()
+	if r.gen == gen && r.conn != nil {
+		r.ready = true
+		close(r.upCh)
+	}
+	r.mu.Unlock()
+	r.p.cfg.Logf("relay %s: connected", r.url)
+	if f := r.p.cfg.OnConnect; f != nil {
+		f(r.url)
+	}
+}
+
+// down records a failed attempt (failures > 0) or the end of a connection,
+// and fails what waited on it.
+func (r *poolRelay) down(err error, failures int) {
+	msg := "connection closed"
+	if err != nil {
+		msg = err.Error()
+	}
+	r.mu.Lock()
+	if r.conn != nil {
+		r.conn = nil
+		if !r.ready {
+			close(r.upCh) // wake the waiters: they wait again on the new channel
+		}
+		r.ready = false
+		r.upCh = make(chan struct{})
+	}
+	r.challenge, r.authed = "", false
+	r.health.Connected = false
+	r.health.Challenged, r.health.Authenticated = false, false
+	r.health.Since = r.p.cfg.Now()
+	r.health.Failures = failures
+	r.health.LastError = msg
+	waiters := r.waiters
+	r.waiters = map[string][]chan okAnswer{}
+	subs := make([]*Subscription, 0, len(r.subs))
+	for _, s := range r.subs {
+		subs = append(subs, s)
+	}
+	r.mu.Unlock()
+	for _, chs := range waiters {
+		for _, ch := range chs {
+			ch <- okAnswer{reason: "connection lost: " + msg, lost: true}
+		}
+	}
+	for _, s := range subs {
+		s.relayDone(r.url)
+	}
+	r.p.cfg.Logf("relay %s: disconnected: %s (failures %d)", r.url, msg, failures)
+	if f := r.p.cfg.OnDisconnect; f != nil {
+		f(r.url, err, failures)
+	}
+}
+
+// read handles the relay's messages, in order, until the connection ends.
+func (r *poolRelay) read(ctx context.Context, conn *Connection) error {
+	for {
+		select {
+		case msg := <-conn.Read():
+			r.handle(ctx, msg)
+		case err := <-conn.Errors():
+			if errors.Is(err, ErrConnectionClosed) || !wire.IsPacketError(err) {
+				return err
+			}
+			r.p.cfg.Logf("relay %s: %v", r.url, err)
+		case <-conn.Closed():
+			// Messages read before the close still count.
+			for {
+				select {
+				case msg := <-conn.Read():
+					r.handle(ctx, msg)
+				default:
+					return nil
+				}
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (r *poolRelay) handle(ctx context.Context, msg wire.SubscriptionResponse) {
+	switch m := msg.(type) {
+	case *wire.OkSubscriptionResponse:
+		r.answer(m.EventID, okAnswer{ok: m.Accepted, reason: m.Message})
+	case *wire.AuthChallengeResponse:
+		r.mu.Lock()
+		r.challenge, r.authed = m.Challenge, false
+		r.health.Challenged, r.health.Authenticated = true, false
+		r.mu.Unlock()
+		if r.p.cfg.AuthOnChallenge && r.p.cfg.Auth != nil {
+			r.p.wg.Go(func() {
+				actx, cancel := context.WithTimeout(r.p.ctx, r.p.cfg.PublishTimeout)
+				defer cancel()
+				if err := r.authenticate(actx); err != nil {
+					r.p.cfg.Logf("relay %s: authentication failed: %v", r.url, err)
+				}
+			})
+		}
+	case *wire.EventSubscriptionResponse:
+		r.event(ctx, m)
+	case *wire.EOSESubscriptionResponse:
+		if s := r.sub(m.SubscriptionID); s != nil {
+			s.relayDone(r.url)
+		}
+	case *wire.ClosedSubscriptionResponse:
+		r.closed(m)
+	case *wire.NoticeSubscriptionResponse:
+		r.p.cfg.Logf("relay %s: notice: %s", r.url, m.Message)
+	}
+}
+
+func (r *poolRelay) sub(id string) *Subscription {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.subs[id]
+}
+
+func (r *poolRelay) event(ctx context.Context, m *wire.EventSubscriptionResponse) {
+	s := r.sub(m.SubscriptionID)
+	if s == nil || m.Event == nil {
+		return
+	}
+	if !s.matches(m.Event) || r.p.cfg.Accept(m.Event) != nil {
+		r.mu.Lock()
+		r.health.Invalid++
+		r.mu.Unlock()
+		return
+	}
+	if s.deliver(ctx, r.url, m.Event) {
+		r.mu.Lock()
+		r.health.Received++
+		r.mu.Unlock()
+	}
+}
+
+// closed handles a relay ending a subscription: when it asks for
+// authentication and the pool can give it, the subscription is sent again
+// once authenticated (once per connection); otherwise it stays closed on
+// this relay until the next connection.
+func (r *poolRelay) closed(m *wire.ClosedSubscriptionResponse) {
+	s := r.sub(m.SubscriptionID)
+	if s == nil {
+		return
+	}
+	if strings.HasPrefix(m.Message, authRequiredClosePrefix) && r.p.cfg.Auth != nil && s.authRetry(r.url) {
+		r.p.wg.Go(func() {
+			ctx, cancel := context.WithTimeout(r.p.ctx, r.p.cfg.PublishTimeout)
+			defer cancel()
+			if err := r.authenticate(ctx); err != nil {
+				r.p.cfg.Logf("relay %s: authentication for a subscription failed: %v", r.url, err)
+				s.relayDone(r.url)
+				return
+			}
+			r.req(s)
+		})
+		return
+	}
+	r.p.cfg.Logf("relay %s: subscription closed: %s", r.url, m.Message)
+	s.relayDone(r.url)
+}
+
+// answer hands an OK to whoever waits for it.
+func (r *poolRelay) answer(id string, a okAnswer) {
+	r.mu.Lock()
+	chs := r.waiters[id]
+	delete(r.waiters, id)
+	r.mu.Unlock()
+	for _, ch := range chs {
+		ch <- a
+	}
+}
+
+// waitUp returns the current connection, waiting for one until ctx ends.
+func (r *poolRelay) waitUp(ctx context.Context) (*Connection, uint64, error) {
+	for {
+		r.mu.Lock()
+		conn, gen, ch, last, ready := r.conn, r.gen, r.upCh, r.health.LastError, r.ready
+		r.mu.Unlock()
+		if ready {
+			return conn, gen, nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			if last == "" {
+				last = "not connected yet"
+			}
+			return nil, 0, fmt.Errorf("not connected: %s", last)
+		case <-r.p.ctx.Done():
+			return nil, 0, ErrPoolClosed
+		}
+	}
+}
+
+// write queues pkt on conn, unless the connection or ctx ends first.
+func (r *poolRelay) write(ctx context.Context, conn *Connection, pkt any) error {
+	select {
+	case conn.Outgoing() <- pkt:
+		return nil
+	case <-conn.Closed():
+		return ErrConnectionClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-r.p.ctx.Done():
+		return ErrPoolClosed
+	}
+}
+
+// send writes pkt on conn and waits for the OK of id; the waiter is
+// registered before the write, so no answer is missed.
+func (r *poolRelay) send(ctx context.Context, conn *Connection, gen uint64, id string, pkt any) okAnswer {
+	ch := make(chan okAnswer, 1)
+	r.mu.Lock()
+	if r.gen != gen || r.conn == nil {
+		r.mu.Unlock()
+		return okAnswer{reason: "connection lost", lost: true}
+	}
+	r.waiters[id] = append(r.waiters[id], ch)
+	r.mu.Unlock()
+	if err := r.write(ctx, conn, pkt); err != nil {
+		r.unwait(id, ch)
+		return okAnswer{reason: err.Error(), lost: true}
+	}
+	select {
+	case a := <-ch:
+		return a
+	case <-ctx.Done():
+		r.unwait(id, ch)
+		return okAnswer{reason: "no answer: " + ctx.Err().Error(), lost: true}
+	}
+}
+
+func (r *poolRelay) unwait(id string, ch chan okAnswer) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	chs := slices.DeleteFunc(r.waiters[id], func(c chan okAnswer) bool { return c == ch })
+	if len(chs) == 0 {
+		delete(r.waiters, id)
+	} else {
+		r.waiters[id] = chs
+	}
+}
+
+// publish sends ev and classifies the answer; a relay that requires
+// authentication gets it (when the pool has a signer) and the event again.
+func (r *poolRelay) publish(ctx context.Context, ev *nip01.Event) PublishResult {
+	ctx, cancel := context.WithTimeout(ctx, r.p.cfg.PublishTimeout)
+	defer cancel()
+	res := r.publishOnce(ctx, ev)
+	if res.Outcome == Failed && strings.HasPrefix(res.Reason, authRequiredClosePrefix) && r.p.cfg.Auth != nil {
+		if err := r.authenticate(ctx); err != nil {
+			res.Reason += "; authentication failed: " + err.Error()
+		} else {
+			res = r.publishOnce(ctx, ev)
+		}
+	}
+	r.mu.Lock()
+	switch res.Outcome {
+	case Published, Duplicate:
+		r.health.Published++
+	case Refused:
+		r.health.Refused++
+	case Failed:
+		r.health.Failed++
+	}
+	if res.RTT > 0 {
+		r.health.RTT = res.RTT
+	}
+	r.mu.Unlock()
+	return res
+}
+
+func (r *poolRelay) publishOnce(ctx context.Context, ev *nip01.Event) PublishResult {
+	res := PublishResult{Relay: r.url, Outcome: Failed}
+	conn, gen, err := r.waitUp(ctx)
+	if err != nil {
+		res.Reason = err.Error()
+		return res
+	}
+	start := time.Now()
+	a := r.send(ctx, conn, gen, ev.ID, wire.NewEventPacket(ev))
+	if !a.lost {
+		res.RTT = max(time.Since(start), time.Nanosecond)
+	}
+	res.Outcome, res.Reason = classifyOK(a), a.reason
+	return res
+}
+
+// classifyOK maps a relay's answer to an outcome by its NIP-01 OK prefix.
+func classifyOK(a okAnswer) PublishOutcome {
+	switch {
+	case a.lost:
+		return Failed
+	case strings.HasPrefix(a.reason, "duplicate:"):
+		return Duplicate
+	case a.ok:
+		return Published
+	}
+	prefix, _, _ := strings.Cut(a.reason, ":")
+	switch prefix {
+	case "invalid", "blocked", "pow", "restricted", "mute":
+		return Refused
+	default: // auth-required, rate-limited, error, or no known prefix
+		return Failed
+	}
+}
+
+// authenticate answers the relay's current challenge with the pool's
+// signer, once per connection.
+func (r *poolRelay) authenticate(ctx context.Context) error {
+	if r.p.cfg.Auth == nil {
+		return errors.New("no Auth signer")
+	}
+	r.authMu.Lock()
+	defer r.authMu.Unlock()
+	conn, gen, err := r.waitUp(ctx)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	authed, challenge := r.authed && r.gen == gen, r.challenge
+	r.mu.Unlock()
+	if authed {
+		return nil
+	}
+	if challenge == "" {
+		return errors.New("the relay sent no challenge")
+	}
+	ev, err := nip42.SignAuthEvent(ctx, r.p.cfg.Auth, challenge, r.url, r.p.cfg.Now())
+	if err != nil {
+		return err
+	}
+	a := r.send(ctx, conn, gen, ev.ID, &wire.AuthPacket{Event: ev})
+	if !a.ok {
+		return fmt.Errorf("refused: %s", a.reason)
+	}
+	r.mu.Lock()
+	if r.gen == gen {
+		r.authed = true
+		r.health.Authenticated = true
+	}
+	r.mu.Unlock()
+	return nil
+}
+
+// addSub registers s and sends it if connected. A subscription already
+// closed is not registered: Close closes done before it removes s from its
+// relays, so whichever runs second sees the other.
+func (r *poolRelay) addSub(s *Subscription) {
+	r.mu.Lock()
+	select {
+	case <-s.done:
+		r.mu.Unlock()
+		return
+	default:
+	}
+	r.subs[s.id] = s
+	r.mu.Unlock()
+	r.req(s)
+}
+
+// req sends s's REQ, resuming from where s is, on the current connection.
+func (r *poolRelay) req(s *Subscription) {
+	r.mu.Lock()
+	conn, live := r.conn, r.subs[s.id] == s
+	r.mu.Unlock()
+	if conn == nil || !live {
+		return
+	}
+	if err := r.write(r.p.ctx, conn, wire.NewRequestPacket(s.id, s.resumeFilters())); err != nil {
+		r.p.cfg.Logf("relay %s: subscription not sent (%v); it is sent again on reconnection", r.url, err)
+	}
+}
+
+// removeSub forgets s and closes it on the relay.
+func (r *poolRelay) removeSub(s *Subscription) {
+	r.mu.Lock()
+	delete(r.subs, s.id)
+	conn := r.conn
+	r.mu.Unlock()
+	if conn == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.p.ctx, r.p.cfg.PublishTimeout)
+	defer cancel()
+	_ = r.write(ctx, conn, wire.NewClosePacket(s.id))
+}
+
+// Subscription is a running subscription over several relays. Its events
+// come on one channel: each relay's in the order the relay sent them, each
+// event once by id however many relays and reconnections bring it.
+type Subscription struct {
+	p      *SharedPool
+	id     string
+	req    SubscribeRequest
+	relays []*poolRelay
+	out    chan RelayEvent
+	done   chan struct{}
+	once   sync.Once
+
+	sendMu sync.RWMutex // senders hold it for reading; Close for writing
+
+	mu        sync.Mutex
+	newest    uint64
+	seen      map[string]uint64
+	authTried map[string]bool // relays already asked to authenticate, this connection
+	pending   map[string]bool // relays not done with their stored events yet
+	allDone   chan struct{}   // closed when pending empties
+}
+
+// seenPrune is the number of remembered ids above which the old ones go.
+const seenPrune = 1 << 14
+
+// Subscribe opens a subscription on every relay of req.Relays. It lasts
+// across disconnections until ctx ends or Close.
+func (p *SharedPool) Subscribe(ctx context.Context, req SubscribeRequest) (*Subscription, error) {
+	s, err := p.open(req)
+	if err != nil {
+		return nil, err
+	}
+	if ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, s.Close)
+		go func() {
+			<-s.done
+			stop()
+		}()
+	}
+	for _, r := range s.relays {
+		r.addSub(s)
+	}
+	return s, nil
+}
+
+func (p *SharedPool) open(req SubscribeRequest) (*Subscription, error) {
+	if len(req.Filters) == 0 {
+		return nil, errors.New("client: a subscription needs a filter")
+	}
+	urls, bad := normalizeRelays(req.Relays)
+	if len(bad) > 0 {
+		return nil, fmt.Errorf("client: not relay URLs: %q", bad)
+	}
+	if len(urls) == 0 {
+		return nil, errors.New("client: no relay to subscribe on")
+	}
+	req.Relays = urls
+	req.Filters = slices.Clone(req.Filters)
+	s := &Subscription{
+		p: p, id: "nmilat:" + strconv.FormatUint(p.subSeq.Add(1), 10), req: req,
+		out: make(chan RelayEvent, p.cfg.SubscriptionBuffer), done: make(chan struct{}),
+		seen: map[string]uint64{}, authTried: map[string]bool{},
+		pending: map[string]bool{}, allDone: make(chan struct{}),
+	}
+	for _, u := range urls {
+		r, err := p.relay(u)
+		if err != nil {
+			return nil, err
+		}
+		s.relays = append(s.relays, r)
+		s.pending[u] = true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, ErrPoolClosed
+	}
+	p.subs[s] = struct{}{}
+	return s, nil
+}
+
+// ID is the subscription id sent to the relays.
+func (s *Subscription) ID() string { return s.id }
+
+// Events yields the events; it is closed once the subscription ended.
+func (s *Subscription) Events() <-chan RelayEvent { return s.out }
+
+// Done is closed when the subscription ends.
+func (s *Subscription) Done() <-chan struct{} { return s.done }
+
+// Since is where a new subscription takes over from this one, such as
+// after a restart: the newest created_at delivered less the overlap, never
+// before the request's own since (the lowest of its filters').
+func (s *Subscription) Since() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sinceLocked(s.baseSince())
+}
+
+func (s *Subscription) baseSince() uint64 {
+	var base uint64
+	for i, f := range s.req.Filters {
+		if i == 0 || f.Since < base {
+			base = f.Since
+		}
+	}
+	return base
+}
+
+func (s *Subscription) sinceLocked(base uint64) uint64 {
+	if s.newest == 0 {
+		return base
+	}
+	overlap := uint64(s.req.Overlap / time.Second)
+	if s.newest <= overlap {
+		return base
+	}
+	return max(s.newest-overlap, base)
+}
+
+// resumeFilters are the filters of a (re)subscription: each from the later
+// of its own since and the resume point.
+func (s *Subscription) resumeFilters() *nip01.SubscriptionFilterGroup {
+	s.mu.Lock()
+	resume := s.sinceLocked(0)
+	s.mu.Unlock()
+	g := nip01.NewSubscriptionFilterGroup()
+	for _, f := range s.req.Filters {
+		c := f
+		c.Since = max(c.Since, resume)
+		g.Add(&c)
+	}
+	return g
+}
+
+// matches reports whether ev fits one of the filters, its time bounds
+// aside: a resumed REQ starts before the filters' own since.
+func (s *Subscription) matches(ev *nip01.Event) bool {
+	for i := range s.req.Filters {
+		if s.req.Filters[i].MatchIgnoringTimestamps(ev) {
+			return true
+		}
+	}
+	return false
+}
+
+// deliver hands an event over once; it reports whether it was new. It
+// waits while the buffer is full.
+func (s *Subscription) deliver(ctx context.Context, relay string, ev *nip01.Event) bool {
+	s.mu.Lock()
+	if _, dup := s.seen[ev.ID]; dup {
+		s.mu.Unlock()
+		return false
+	}
+	s.seen[ev.ID] = ev.CreatedAt
+	if ev.CreatedAt > s.newest {
+		s.newest = ev.CreatedAt
+	}
+	if len(s.seen) > seenPrune {
+		// A resumed REQ starts at the resume point: older ids cannot
+		// come back from a relay that honours since.
+		cut := s.sinceLocked(0)
+		for id, at := range s.seen {
+			if at < cut {
+				delete(s.seen, id)
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	s.sendMu.RLock()
+	defer s.sendMu.RUnlock()
+	select {
+	case <-s.done:
+		return false
+	default:
+	}
+	select {
+	case s.out <- RelayEvent{Relay: relay, Event: ev}:
+		return true
+	case <-s.done:
+	case <-ctx.Done():
+	}
+	return false
+}
+
+// authRetry reports whether relay may be asked to authenticate for s now:
+// once per connection.
+func (s *Subscription) authRetry(relay string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.authTried[relay] {
+		return false
+	}
+	s.authTried[relay] = true
+	return true
+}
+
+func (s *Subscription) resetAuthRetry(relay string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.authTried, relay)
+}
+
+// relayDone records that relay finished its stored events, refused the
+// subscription or disconnected.
+func (s *Subscription) relayDone(relay string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pending[relay] {
+		delete(s.pending, relay)
+		if len(s.pending) == 0 {
+			close(s.allDone)
+		}
+	}
+}
+
+// Close ends the subscription on every relay and closes Events.
+func (s *Subscription) Close() {
+	s.once.Do(func() {
+		close(s.done)
+		for _, r := range s.relays {
+			r.removeSub(s)
+		}
+		s.sendMu.Lock()
+		close(s.out)
+		s.sendMu.Unlock()
+		s.p.mu.Lock()
+		delete(s.p.subs, s)
+		s.p.mu.Unlock()
+	})
+}
+
+// Fetch returns the stored events matching filters on relays: each relay
+// is asked once and is done at its end of stored events (EOSE), its
+// refusal, its failure, PublishTimeout without a connection, or when ctx
+// ends. Events come checked and deduplicated by id.
+func (p *SharedPool) Fetch(ctx context.Context, relays []string, filters ...nip01.SubscriptionFilter) ([]RelayEvent, error) {
+	s, err := p.open(SubscribeRequest{Relays: relays, Filters: filters})
+	if err != nil {
+		return nil, err
+	}
+	defer s.Close()
+	for _, r := range s.relays {
+		go func() {
+			wctx, cancel := context.WithTimeout(ctx, p.cfg.PublishTimeout)
+			defer cancel()
+			if _, _, err := r.waitUp(wctx); err != nil {
+				s.relayDone(r.url)
+				return
+			}
+			r.addSub(s)
+		}()
+	}
+	var got []RelayEvent
+	for {
+		select {
+		case ev := <-s.out:
+			got = append(got, ev)
+			continue
+		case <-s.allDone:
+		case <-ctx.Done():
+		case <-p.ctx.Done():
+		}
+		break
+	}
+	s.Close()
+	for ev := range s.out {
+		got = append(got, ev)
+	}
+	return got, nil
+}
