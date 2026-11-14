@@ -173,6 +173,16 @@ func (sf *SubscriptionFilter) Match(event *Event) bool {
 	return true
 }
 
+// MatchIgnoringTimestamps is Match without the Since and Until bounds: for a
+// client that resumes a subscription from an earlier since than it asked
+// for, or receives events whose created_at is deliberately in the past
+// (NIP-59 gift wraps).
+func (sf *SubscriptionFilter) MatchIgnoringTimestamps(event *Event) bool {
+	c := *sf
+	c.Since, c.Until = 0, 0
+	return c.Match(event)
+}
+
 // hasMatchingPrefix reports whether any entry in candidates that is
 // shorter than a full 32-byte hex id/pubkey is a prefix of full.
 func hasMatchingPrefix(candidates []string, full string) bool {

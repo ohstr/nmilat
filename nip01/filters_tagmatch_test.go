@@ -45,3 +45,20 @@ func TestFilterTagWithNoValuesMatchesNothing(t *testing.T) {
 		t.Error("a filter without the key must not constrain the tag")
 	}
 }
+
+func TestMatchIgnoringTimestamps(t *testing.T) {
+	f := &SubscriptionFilter{Kinds: []int{1059}, Since: 100, Until: 200}
+	old := &Event{Kind: 1059, CreatedAt: 50}
+	if f.Match(old) {
+		t.Fatal("Match must apply since")
+	}
+	if !f.MatchIgnoringTimestamps(old) {
+		t.Fatal("MatchIgnoringTimestamps must ignore since")
+	}
+	if f.MatchIgnoringTimestamps(&Event{Kind: 1, CreatedAt: 150}) {
+		t.Fatal("other constraints still apply")
+	}
+	if f.Since != 100 || f.Until != 200 {
+		t.Fatal("the filter must not change")
+	}
+}
