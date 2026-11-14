@@ -1021,6 +1021,7 @@ privacy and performance fixes.
 
 ### Fixed
 
+- Fixes `SubscriptionFilter.Match` matching a `#x` filter against every tag value: it now looks only at the first value, as NIP-01 and the relay's tag index do, so a relay hint or marker no longer matches. A key with a nil or empty list matches nothing and marshals as `[]`, never `null`.
 - Fixes `nip01.Event` marshalling nil `Tags` as `"tags":null`, which relays may refuse: it now writes `[]`, as NIP-01 defines tags as an array. Ids are unchanged.
 - Fixes a private-transport item whose `params` is present but not an object (a literal `null`, string, number or array) being accepted at I1 and hashed inconsistently with the absent/empty `{}` case; such an item is now refused at serve and build time, closing a cross-implementation `ph`-mismatch that would be answered with an information-free omission. ([#252](https://github.com/ohstr/nmilat/pull/252))
 - Fixes `ResolvedConnectionKey` rejecting a connection_key target with no platform, and a platform-less one being read as a pubkey: the platform is optional (a NIP-CASH `connection_key` carries only `identity_value` + `ia_pubkey` on the wire, and a bare `nconnection` need not name one), so a connection_key is now addressable — and a lost mint/transfer reply to it recoverable — without a platform. ([#253](https://github.com/ohstr/nmilat/pull/253))
