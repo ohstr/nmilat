@@ -138,10 +138,20 @@ func verify(r *http.Request, opts Options, pubkeyAllowed func(pubkey string) boo
 		return "", ErrInvalidNIP98Event
 	}
 
+	reqURL := utils.GetFullHTTPURL(r)
+	if opts.ExpectURL != "" {
+		reqURL = opts.ExpectURL
+	}
+	return verifyEvent(&event, reqURL, r.Method, opts, pubkeyAllowed)
+}
+
+// verifyEvent runs every NIP-98 check on event against the request URL and
+// method it is meant to authorize.
+func verifyEvent(event *nip01.Event, reqURL, reqMethod string, opts Options, pubkeyAllowed func(pubkey string) bool) (string, error) {
 	// 1. Must be kind 27235, from a key in its one spelling (64 lower-case hex):
 	// a key sent in upper case would otherwise verify and come back as sent, a
 	// second name for one key in whatever a caller keys on it (limits, maps, logs)
-	if event.Kind != 27235 || !lowerHex64(event.PubKey) {
+	if event.Kind != KindHTTPAuth || !lowerHex64(event.PubKey) {
 		return "", ErrInvalidNIP98Event
 	}
 
@@ -180,10 +190,6 @@ func verify(r *http.Request, opts Options, pubkeyAllowed func(pubkey string) boo
 	// 5. Verify tags
 	var hasURL, hasMethod bool
 	var payloadTags []string
-	reqURL := utils.GetFullHTTPURL(r)
-	if opts.ExpectURL != "" {
-		reqURL = opts.ExpectURL
-	}
 
 	for _, tag := range event.Tags {
 		if len(tag) < 2 {
@@ -197,7 +203,7 @@ func verify(r *http.Request, opts Options, pubkeyAllowed func(pubkey string) boo
 			}
 		case "method":
 			hasMethod = true
-			if tag[1] != r.Method || (opts.ExpectMethod != "" && tag[1] != opts.ExpectMethod) {
+			if tag[1] != reqMethod || (opts.ExpectMethod != "" && tag[1] != opts.ExpectMethod) {
 				return "", ErrMethodMismatch
 			}
 		case "payload":

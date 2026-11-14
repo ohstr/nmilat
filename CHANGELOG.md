@@ -8,6 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds an event-level `nip98` for requests that are not an `*http.Request` (gRPC calls, signed proofs): `Request`, `NewEvent` and `SignEvent` build a deterministic kind 27235 event (an explicit `created_at`, extra tags, no salt), `VerifyEvent` and `VerifyEventAnyPubkey` run `Verify`'s checks on it, and `EncodeEvent`/`DecodeEvent`, `AuthHeader`/`ParseAuthHeader` and `PayloadHash` carry it. `SignEvent` refuses a signer that returns another event (`ErrSigner`).
 - Adds `nip59.WithNow` (the clock a seal's and a wrap's `created_at` are randomized back from, now taken by `Wrap`, `WrapWithKey`, `Seal` and `WrapSeal`) and `RandomizedCreatedAtFrom`. Adds `ErrBadWrap`, `ErrBadSeal` and `ErrBadRumor`, which name the layer an unwrap failed at and also match `ErrNotWrap`; `Unwrap` and `ParseRumor` now return them and `ErrRumorAuthor`.
 - Adds `nip49.EncryptKey` and `DecryptKey`, which take and return the secret key as bytes the caller can zero, with the scrypt cost and `KeySecurity` byte chosen by the caller.
 - Adds `nip44.ConversationKey` (a parsed key and a hex pubkey) and `Keys.Zero`. `GenerateConversationKey` now zeroes the ECDH shared secret, and `Encrypt`, `Decrypt` and the hex helpers zero their message keys, padded plaintext and conversation key after use.
