@@ -37,9 +37,9 @@ import (
 	"time"
 
 	"github.com/ohstr/nmilat/nip01"
-	"github.com/ohstr/nmilat/nip19"
 	"github.com/ohstr/nmilat/nip46"
 	relayclient "github.com/ohstr/nmilat/relay/client"
+	"github.com/ohstr/nmilat/utils"
 )
 
 const (
@@ -62,32 +62,38 @@ type URI struct {
 	Secret string
 }
 
-// ParseURI parses a bunker:// URI. A relay given without a scheme is read
-// as wss://; non-websocket relays are rejected.
+// ErrInvalidURI is wrapped by every ParseURI refusal. Its messages never
+// quote the URI: its secret is a credential.
+var ErrInvalidURI = errors.New("bunker: invalid bunker:// URI")
+
+// ParseURI parses a bunker:// URI: the signer's public key and at least one
+// relay, each a ws:// or wss:// URL with a host. A relay of another scheme,
+// or with none, is refused rather than guessed at.
 func ParseURI(s string) (*URI, error) {
 	u, err := url.Parse(strings.TrimSpace(s))
 	if err != nil {
-		return nil, fmt.Errorf("bunker: invalid URI: %w", err)
+		return nil, fmt.Errorf("%w: not a URI", ErrInvalidURI)
 	}
 	if !strings.EqualFold(u.Scheme, URIScheme) {
-		return nil, fmt.Errorf("bunker: want a %s:// URI, got %q", URIScheme, u.Scheme)
+		return nil, fmt.Errorf("%w: not a %s:// URI", ErrInvalidURI, URIScheme)
 	}
-	if err := nip19.CheckPublicKey(u.Host); err != nil {
-		return nil, fmt.Errorf("bunker: invalid signer pubkey: %w", err)
+	signer := strings.ToLower(u.Host)
+	if !utils.IsValidPublicKey(signer) {
+		return nil, fmt.Errorf("%w: the signer key is not a public key", ErrInvalidURI)
 	}
 	q := u.Query()
 	var relays []string
-	for _, raw := range q["relay"] {
-		r, err := normalizeRelay(raw)
+	for i, raw := range q["relay"] {
+		r, err := parseRelay(raw)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("%w: relay %d: %v", ErrInvalidURI, i+1, err)
 		}
 		relays = append(relays, r)
 	}
 	if len(relays) == 0 {
-		return nil, errors.New("bunker: URI names no usable relay")
+		return nil, fmt.Errorf("%w: no relay", ErrInvalidURI)
 	}
-	return &URI{SignerPubKey: strings.ToLower(u.Host), Relays: relays, Secret: q.Get("secret")}, nil
+	return &URI{SignerPubKey: signer, Relays: relays, Secret: q.Get("secret")}, nil
 }
 
 // String formats u as a bunker:// URI.
@@ -111,24 +117,31 @@ func NewSecret() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// normalizeRelay reads a relay param, defaulting to wss:// and rejecting
-// anything that isn't a websocket URL with a host.
+// normalizeRelay reads a relay an app or a saved session gives, defaulting
+// to wss:// and rejecting anything that isn't a websocket URL with a host.
 func normalizeRelay(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw != "" && !strings.Contains(raw, "://") {
+		raw = "wss://" + raw
+	}
+	return parseRelay(raw)
+}
+
+// parseRelay reads a ws:// or wss:// relay URL with a host. Its errors do
+// not quote raw.
+func parseRelay(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", errors.New("empty relay")
 	}
-	if !strings.Contains(raw, "://") {
-		raw = "wss://" + raw
-	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", err
+		return "", errors.New("not a URL")
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "ws", "wss":
 	default:
-		return "", fmt.Errorf("unsupported relay scheme %q", u.Scheme)
+		return "", errors.New("not a ws:// or wss:// URL")
 	}
 	if u.Host == "" {
 		return "", errors.New("relay has no host")

@@ -708,6 +708,7 @@ privacy and performance fixes.
 
 ### Changed
 
+- Changes `bunker.ParseURI` (and so `Dial`) to refuse a relay that is not a ws:// or wss:// URL, or has no scheme, instead of skipping it or reading it as wss://, and a signer key not on the curve. Every refusal wraps the new `ErrInvalidURI`.
 - Changes `NewNWCClient` to refuse a pairing whose secret is not a valid key when no `WithNWCKey` is given, instead of failing every call later. (c772dd4)
 - Changes `bunker.Client` to run on a `relayclient.SharedPool`: a request is sent after the answer subscription on each connection, a call fails with `ErrNoRelay` naming each relay's answer when none takes the request, and answers are deduplicated across relays. (f2899a7)
 - Changes `nip42.ValidateAuthEvent` to match the `relay` tag after URL normalization as well as exactly, as NIP-42 allows, so `wss://relay.example` authenticates to a relay that knows itself as `wss://relay.example/`. (1e4ae9e)
@@ -1047,6 +1048,7 @@ privacy and performance fixes.
 
 ### Fixed
 
+- Fixes `bunker.ParseURI` errors quoting the URI, pairing secret included, when it does not parse.
 - Fixes `utils.GetLud16URL` building an https URL for an `.onion` Lightning address, which LUD-16 reaches over http, and `DecodeLNURL` refusing an `.onion` URL with a port.
 - Fixes `nip47.ParsePairingURI` quoting the whole connection URI, secret included, in its error for a malformed URI. (50dc455)
 - Fixes `relay.NormalizeRelayURL` dropping the brackets of an IPv6 host, which gave a URL no client could dial. (407e4b8)
