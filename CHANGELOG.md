@@ -8,6 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `bunker.ClientOptions.Key` (the client's conversation key as a `nip46.Key`, so it never becomes a hex string; `Session.ClientKey` is then empty) and `ClientOptions.Pool` (a caller's `relayclient.SharedPool`, with its TLS, dialer and AUTH signer, in place of the client's own connections).
 - Adds `relay/client.SharedPool`: one connection per relay shared by every `Publish`, `Subscribe` and `Fetch`, reconnecting with backoff and jitter. Subscriptions resume from the newest event less an `Overlap` after a reconnect, deliver each relay's events in order and once by id, and wait for a slow reader rather than drop; publications return a `PublishOutcome` per relay, AUTH is answered on demand through a `keys.Signer`, `Accept` admits events, and `Health` reports each relay's state and counters.
 - Adds `nip42.SignAuthEvent` (the AUTH answer signed through a `keys.Signer` at the caller's clock), `ValidateAuthEventAt` (an explicit now) and `VerifyAuthEvent` (tags, window, id and signature; returns the pubkey).
 - Adds `nip46.NewRequestEventWith`, `NewResponseEventWith`, `NewErrorResponseEventWith`, `ParseRequestEventWith` and `ParseResponseEventWith`: NIP-46 events encrypted, signed and opened through a `Key` instead of a hex private key.
@@ -698,6 +699,7 @@ privacy and performance fixes.
 
 ### Changed
 
+- Changes `bunker.Client` to run on a `relayclient.SharedPool`: a request is sent after the answer subscription on each connection, a call fails with `ErrNoRelay` naming each relay's answer when none takes the request, and answers are deduplicated across relays.
 - Changes `nip42.ValidateAuthEvent` to match the `relay` tag after URL normalization as well as exactly, as NIP-42 allows, so `wss://relay.example` authenticates to a relay that knows itself as `wss://relay.example/`.
 - Changes `GroupsService` to lock each group, not every group, for a write: writes to different groups no longer wait on each other, while a reparent or a linked group's edit or deletion still runs alone, and the 39001/39003 republish locks one group at a time. A `SetAuthorizer` function may run with its group locked, so it must not call `GroupsService` mutators or block, and also runs concurrently from read paths. ([#247](https://github.com/ohstr/nmilat/pull/247), [#250](https://github.com/ohstr/nmilat/pull/250))
 - Changes `testlogger` to drop log lines written once its own cleanup has run, such as from a goroutine the test left behind, rather than pass them to `t.Log`, which races the test's completion and can panic; cleanups run last registered first, so lines from a cleanup registered before `New` are dropped too. ([#244](https://github.com/ohstr/nmilat/pull/244))
