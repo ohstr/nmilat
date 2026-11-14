@@ -59,7 +59,9 @@ type ServerConfig struct {
 	Delay func(call *Call) time.Duration
 }
 
-// Server is a NIP-46 remote signer listening on relays.
+// Server is a NIP-46 remote signer listening on relays. A request that
+// reaches it over several relays is handled once: each client's request id
+// is answered on the relay it came in on first.
 type Server struct {
 	cfg          ServerConfig
 	userPub      string
@@ -76,6 +78,7 @@ type Server struct {
 	started   chan struct{} // closed once Run added the relays
 
 	decisionMu sync.Mutex
+	seen       *seenRequests // relay requests already taken, by client and id
 	// clientMu guards clientLocks: one per client pubkey with a session
 	// step (connect, logout) in flight, serializing that client's steps.
 	clientMu    sync.Mutex
@@ -154,6 +157,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		relays:       relays,
 		guard:        nip46.NewKeyGuard(guarded, cfg.Guard...),
 		clientLocks:  map[string]*clientLock{},
+		seen:         newSeenRequests(seenRequestsSize),
 		started:      make(chan struct{}),
 	}
 	filter := nip01.NewSubscriptionFilterGroup(&nip01.SubscriptionFilter{
@@ -326,6 +330,11 @@ func (s *Server) handleEvent(conn *relayclient.Connection, ev *nip01.Event) {
 		return
 	}
 
+	// One request reaches every relay the app publishes to: answer it once.
+	if !s.seen.add(strings.ToLower(req.PubKey), req.RequestID) {
+		return
+	}
+
 	ctx := s.lifeCtx()
 	if s.cfg.Silent != nil && s.cfg.Silent(s.newCall(req, encryption)) {
 		return
@@ -368,7 +377,9 @@ func (s *Server) handleEvent(conn *relayclient.Connection, ev *nip01.Event) {
 // the method (and the policy), reports the decision, and returns the
 // signed response event, encrypted with encryption. The error is only for
 // a response that could not be built. Useful for tests and for carrying
-// requests over another transport.
+// requests over another transport. Unlike a request from a relay, which
+// is answered once per client and id however many relays bring it, every
+// request passed to Handle is answered.
 //
 // A Call.SendAuthURL made while Handle runs fails: there is no relay to send
 // it on.
@@ -643,4 +654,38 @@ func short(s string) string {
 		return s
 	}
 	return s[:8]
+}
+
+// seenRequestsSize is how many relay requests the server remembers to
+// answer each once.
+const seenRequestsSize = 10_000
+
+// seenRequests is a bounded set of (client, request id): the oldest is
+// forgotten first.
+type seenRequests struct {
+	mu   sync.Mutex
+	set  map[string]struct{}
+	ring []string
+	next int
+}
+
+func newSeenRequests(size int) *seenRequests {
+	return &seenRequests{set: map[string]struct{}{}, ring: make([]string, size)}
+}
+
+// add records client's request id and reports whether it was new.
+func (s *seenRequests) add(client, id string) bool {
+	key := client + "\x00" + id
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.set[key]; ok {
+		return false
+	}
+	if old := s.ring[s.next]; old != "" {
+		delete(s.set, old)
+	}
+	s.ring[s.next] = key
+	s.set[key] = struct{}{}
+	s.next = (s.next + 1) % len(s.ring)
+	return true
 }

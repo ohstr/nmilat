@@ -1053,6 +1053,7 @@ privacy and performance fixes.
 
 ### Fixed
 
+- Fixes `bunker.Server` handling a request twice when it arrives over two relays: each client's request id is now decided and answered once, so a duplicate connect no longer sends a refusal after the pairing's ack.
 - Fixes NIP-46 and NIP-47 answers lost to a relay that had not yet registered the answer subscription: `bunker.Client` sends nothing before its subscription is `Ready` and `NewPairing` waits for it, the bunker server answers a `nostrconnect://` URI only on a synced connection, and `PoolNWCClient` subscribes with `WaitReady`. (9b2d806)
 - Fixes `bunker.Client.Sign` refusing a correctly signed event whose nonce tag names a proof-of-work target not yet met: the client and server check NIP-46 events and signed results with `nip01.WithoutPowCheck`, as nonce tags carry no meaning there. (a6403dd)
 - Fixes `bunker.ParseURI` errors quoting the URI, pairing secret included, when it does not parse. (f64c2b0)
