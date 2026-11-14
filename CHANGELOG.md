@@ -8,6 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `relayclient.WithNWCKey` (the NWC connection key as a `keys.Sealer`, so the pairing need carry no secret) and `WithNWCConnectionConfig` (the caller's TLS, headers and dialer for every relay hint), and `PoolNWCClient`, a NIP-47 client whose calls and notifications travel on a caller's `SharedPool`.
 - Adds `nip47.NewRequestEventWith`, `ParseRequestEventWith`, `NewResponseEventWith`, `NewErrorResponseEventWith`, `ParseResponseEventWith`, `NewNotificationEventWith` and `ParseNotificationEventWith`, which encrypt, sign and open NWC events through a `keys.Sealer`, and `PairingInfo.Key`, the connection secret as a `keys.Secret`.
 - Adds `bunker.ClientOptions.Key` (the client's conversation key as a `nip46.Key`, so it never becomes a hex string; `Session.ClientKey` is then empty) and `ClientOptions.Pool` (a caller's `relayclient.SharedPool`, with its TLS, dialer and AUTH signer, in place of the client's own connections).
 - Adds `relay/client.SharedPool`: one connection per relay shared by every `Publish`, `Subscribe` and `Fetch`, reconnecting with backoff and jitter. Subscriptions resume from the newest event less an `Overlap` after a reconnect, deliver each relay's events in order and once by id, and wait for a slow reader rather than drop; publications return a `PublishOutcome` per relay, AUTH is answered on demand through a `keys.Signer`, `Accept` admits events, and `Health` reports each relay's state and counters.
@@ -700,6 +701,7 @@ privacy and performance fixes.
 
 ### Changed
 
+- Changes `NewNWCClient` to refuse a pairing whose secret is not a valid key when no `WithNWCKey` is given, instead of failing every call later.
 - Changes `bunker.Client` to run on a `relayclient.SharedPool`: a request is sent after the answer subscription on each connection, a call fails with `ErrNoRelay` naming each relay's answer when none takes the request, and answers are deduplicated across relays.
 - Changes `nip42.ValidateAuthEvent` to match the `relay` tag after URL normalization as well as exactly, as NIP-42 allows, so `wss://relay.example` authenticates to a relay that knows itself as `wss://relay.example/`.
 - Changes `GroupsService` to lock each group, not every group, for a write: writes to different groups no longer wait on each other, while a reparent or a linked group's edit or deletion still runs alone, and the 39001/39003 republish locks one group at a time. A `SetAuthorizer` function may run with its group locked, so it must not call `GroupsService` mutators or block, and also runs concurrently from read paths. ([#247](https://github.com/ohstr/nmilat/pull/247), [#250](https://github.com/ohstr/nmilat/pull/250))
