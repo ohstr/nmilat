@@ -49,6 +49,14 @@ type ServerConfig struct {
 
 	// Now overrides the clock, for tests.
 	Now func() time.Time
+
+	// Silent, if set, makes the server drop each request it reports true
+	// for, unanswered and undecided: a signer that is down or ignores an
+	// app, for tests. Only requests from relays (Run) pass through it.
+	Silent func(call *Call) bool
+	// Delay, if set, holds each response from a relay request for the
+	// duration it returns: a slow signer or network, for tests.
+	Delay func(call *Call) time.Duration
 }
 
 // Server is a NIP-46 remote signer listening on relays.
@@ -302,6 +310,9 @@ func (s *Server) handleEvent(conn *relayclient.Connection, ev *nip01.Event) {
 	}
 
 	ctx := s.lifeCtx()
+	if s.cfg.Silent != nil && s.cfg.Silent(s.newCall(req, encryption)) {
+		return
+	}
 	sendAuth := func(ctx context.Context, call *Call, authURL string) error {
 		ev, err := nip46.NewAuthURLResponseEvent(s.transportKey, call.Client, call.ID, authURL, call.Encryption)
 		if err != nil {
@@ -315,10 +326,21 @@ func (s *Server) handleEvent(conn *relayclient.Connection, ev *nip01.Event) {
 		}
 		return nil
 	}
-	resp, _, err := s.handle(ctx, req, encryption, sendAuth)
+	resp, call, err := s.handle(ctx, req, encryption, sendAuth)
 	if err != nil {
 		s.cfg.Logf("could not build a response to %s", req.RequestID)
 		return
+	}
+	if s.cfg.Delay != nil {
+		if d := s.cfg.Delay(call); d > 0 {
+			t := time.NewTimer(d)
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+				t.Stop()
+				return
+			}
+		}
 	}
 	if !conn.Send(resp) {
 		s.cfg.Logf("relay %s: closed before the response to %s went out", conn.Relay(), req.RequestID)
