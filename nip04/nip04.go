@@ -20,13 +20,57 @@ import (
 	"github.com/ohstr/nmilat/utils"
 )
 
+// Encrypt encrypts data from senderPrivKey to receiverPubKey (both hex).
+// EncryptShared takes the shared secret instead, for a caller that holds its
+// key as bytes or derives the secret elsewhere.
 func Encrypt(data, senderPrivKey, receiverPubKey string) (string, error) {
 
 	sharedSecret, err := deriveSharedSecret(senderPrivKey, receiverPubKey)
 	if err != nil {
 		return "", fmt.Errorf("failed to derive shared secret: %w", err)
 	}
+	defer clear(sharedSecret)
 
+	return EncryptShared(data, sharedSecret)
+}
+
+// Decrypt decrypts a NIP-04 payload from senderPubKeyHex with
+// receiverPrivKeyHex. DecryptShared takes the shared secret instead.
+func Decrypt(data, senderPubKeyHex, receiverPrivKeyHex string) (string, error) {
+
+	sharedSecret, err := deriveSharedSecret(receiverPrivKeyHex, senderPubKeyHex)
+	if err != nil {
+		return "", fmt.Errorf("failed to derive shared secret: %w", err)
+	}
+	defer clear(sharedSecret)
+
+	return DecryptShared(data, sharedSecret)
+}
+
+// SharedSecret is the NIP-04 key between priv and the x-only peerPubKey
+// (hex): the 32-byte x coordinate of their ECDH point. Zero it with clear
+// once done.
+func SharedSecret(priv *btcec.PrivateKey, peerPubKey string) ([]byte, error) {
+	if priv == nil {
+		return nil, errors.New("invalid private key: nil")
+	}
+	pubKeyBytes, err := hex.DecodeString(peerPubKey)
+	if err != nil {
+		return nil, fmt.Errorf("invalid public key: %w", err)
+	}
+	pubKey, err := schnorr.ParsePubKey(pubKeyBytes)
+	if err != nil {
+		return nil, fmt.Errorf("unable to parse public key: %w", err)
+	}
+	return btcec.GenerateSharedSecret(priv, pubKey), nil
+}
+
+// EncryptShared encrypts data under a 32-byte NIP-04 shared secret (see
+// SharedSecret) with a random IV, as "<base64 ciphertext>?iv=<base64 iv>".
+func EncryptShared(data string, sharedSecret []byte) (string, error) {
+	if len(sharedSecret) != 32 {
+		return "", fmt.Errorf("invalid shared secret length %d", len(sharedSecret))
+	}
 	iv, ciphertext, err := encryptAESCBC(sharedSecret, []byte(data))
 	if err != nil {
 		return "", fmt.Errorf("encryption failed: %w", err)
@@ -35,7 +79,11 @@ func Encrypt(data, senderPrivKey, receiverPubKey string) (string, error) {
 	return fmt.Sprintf("%s?iv=%s", base64.StdEncoding.EncodeToString(ciphertext), base64.StdEncoding.EncodeToString(iv)), nil
 }
 
-func Decrypt(data, senderPubKeyHex, receiverPrivKeyHex string) (string, error) {
+// DecryptShared decrypts a NIP-04 payload under a 32-byte shared secret.
+func DecryptShared(data string, sharedSecret []byte) (string, error) {
+	if len(sharedSecret) != 32 {
+		return "", fmt.Errorf("invalid shared secret length %d", len(sharedSecret))
+	}
 
 	tabs := strings.Split(data, "?iv=")
 	if len(tabs) != 2 {
@@ -52,11 +100,6 @@ func Decrypt(data, senderPubKeyHex, receiverPrivKeyHex string) (string, error) {
 		return "", fmt.Errorf("invalid ciphertext: %w", err)
 	}
 
-	sharedSecret, err := deriveSharedSecret(receiverPrivKeyHex, senderPubKeyHex)
-	if err != nil {
-		return "", fmt.Errorf("failed to derive shared secret: %w", err)
-	}
-
 	plaintext, err := decryptAESCBC(iv, sharedSecret, ciphertext)
 	if err != nil {
 		return "", fmt.Errorf("decryption failed: %w", err)
@@ -71,17 +114,9 @@ func deriveSharedSecret(privKeyHex, pubKeyHex string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid private key: %w", err)
 	}
+	defer privKey.Zero()
 
-	pubKeyBytes, err := hex.DecodeString(pubKeyHex)
-	if err != nil {
-		return nil, fmt.Errorf("invalid public key: %w", err)
-	}
-	pubKey, err := schnorr.ParsePubKey(pubKeyBytes)
-	if err != nil {
-		return nil, fmt.Errorf("unable to parse public key: %w", err)
-	}
-
-	return btcec.GenerateSharedSecret(privKey, pubKey), nil // X shared point
+	return SharedSecret(privKey, pubKeyHex)
 }
 
 func encryptAESCBC(key, plaintext []byte) ([]byte, []byte, error) {
