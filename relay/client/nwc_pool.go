@@ -90,7 +90,8 @@ func (c *PoolNWCClient) Call(ctx context.Context, method string, params any, opt
 		return nil, fmt.Errorf("build request: %w", err)
 	}
 	sub, err := c.pool.Subscribe(ctx, SubscribeRequest{
-		Relays: c.relays,
+		Relays:    c.relays,
+		WaitReady: true, // the wallet's answers are ephemeral
 		Filters: []nip01.SubscriptionFilter{{
 			Kinds:   []int{nip47.KindNWCResponse},
 			Authors: []string{c.wallet},
@@ -102,8 +103,8 @@ func (c *PoolNWCClient) Call(ctx context.Context, method string, params any, opt
 	}
 	defer sub.Close()
 
-	// The pool sends the subscription before the request on each
-	// connection, so an answer cannot overtake it.
+	// The subscription is Ready: every relay registered it, so the answer,
+	// ephemeral, cannot come before it.
 	unsent := make(chan error, 1)
 	go func() {
 		var why []string
@@ -166,7 +167,8 @@ func (c *PoolNWCClient) CallInto(ctx context.Context, method string, params, out
 // waits for a slow reader. The channel closes when ctx ends.
 func (c *PoolNWCClient) Notifications(ctx context.Context) (<-chan *nip47.Notification, error) {
 	sub, err := c.pool.Subscribe(ctx, SubscribeRequest{
-		Relays: c.relays,
+		Relays:    c.relays,
+		WaitReady: true, // the wallet's answers are ephemeral
 		Filters: []nip01.SubscriptionFilter{{
 			Kinds:   []int{nip47.KindNWCNotification, nip47.KindNWCLegacyNotification},
 			Authors: []string{c.wallet},

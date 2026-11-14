@@ -85,14 +85,15 @@ type Pool struct {
 	cfg  PoolConfig
 	seen *idSet
 
-	mu        sync.Mutex
-	order     []string
-	running   map[string]bool
-	conns     map[string]*Connection
-	attempted map[string]bool
-	state     map[string]*relayState
-	changed   chan struct{} // closed and replaced on every connect or failed dial
-	wg        sync.WaitGroup
+	mu          sync.Mutex
+	order       []string
+	running     map[string]bool
+	conns       map[string]*Connection
+	syncedConns map[string]*Connection // relays whose current connection finished a sync
+	attempted   map[string]bool
+	state       map[string]*relayState
+	changed     chan struct{} // closed and replaced on every connect or failed dial
+	wg          sync.WaitGroup
 }
 
 // NewPool validates cfg and returns an idle Pool; Add starts relays.
@@ -110,12 +111,13 @@ func NewPool(cfg PoolConfig) (*Pool, error) {
 		cfg.AuthWait = defaultAuthWait
 	}
 	p := &Pool{
-		cfg:       cfg,
-		running:   map[string]bool{},
-		conns:     map[string]*Connection{},
-		attempted: map[string]bool{},
-		state:     map[string]*relayState{},
-		changed:   make(chan struct{}),
+		cfg:         cfg,
+		running:     map[string]bool{},
+		conns:       map[string]*Connection{},
+		syncedConns: map[string]*Connection{},
+		attempted:   map[string]bool{},
+		state:       map[string]*relayState{},
+		changed:     make(chan struct{}),
 	}
 	if cfg.Dedupe {
 		size := cfg.DedupeSize
@@ -260,10 +262,69 @@ func (p *Pool) Conn(ctx context.Context, relay string, timeout time.Duration) (*
 	}
 }
 
+// SyncedConn is Conn for a connection whose subscription has synced (the
+// relay sent EOSE for it): an ephemeral event the relay accepts from then
+// on reaches the pool, where one before may not.
+func (p *Pool) SyncedConn(ctx context.Context, relay string, timeout time.Duration) (*Connection, error) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for {
+		p.mu.Lock()
+		c, ok := p.syncedConns[relay]
+		_, connected := p.conns[relay]
+		failed := !connected && p.attempted[relay]
+		ch := p.changed
+		p.mu.Unlock()
+		if ok {
+			return c, nil
+		}
+		if failed {
+			return nil, fmt.Errorf("relay %s is unreachable", relay)
+		}
+		select {
+		case <-ch:
+		case <-deadline.C:
+			return nil, fmt.Errorf("timed out waiting for relay %s to sync", relay)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// WaitSynced blocks until every relay the pool serves has synced its
+// current connection or failed its latest dial, or ctx ends. A relay that
+// keeps the subscription closed (AUTH refused) holds it until ctx ends.
+func (p *Pool) WaitSynced(ctx context.Context) error {
+	for {
+		p.mu.Lock()
+		waiting := false
+		for _, key := range p.order {
+			_, connected := p.conns[key]
+			_, synced := p.syncedConns[key]
+			if !synced && (connected || !p.attempted[key]) {
+				waiting = true
+				break
+			}
+		}
+		ch := p.changed
+		p.mu.Unlock()
+		if !waiting {
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // SendTo sends ev on each of relays, concurrently. A relay the pool isn't
 // serving is added for life's span; one that doesn't come up within 5s is
 // dropped again, so a dead host isn't retried forever. It reports how many
-// relays took ev and which it tried.
+// relays took ev and which it tried. Each relay's connection is used once
+// its subscription has synced (SyncedConn), so answers to ev are not
+// missed.
 func (p *Pool) SendTo(ctx, life context.Context, relays []string, ev *nip01.Event) (sent int, tried []string) {
 	seen := map[string]bool{}
 	results := make(chan bool, len(relays))
@@ -290,7 +351,7 @@ func (p *Pool) SendTo(ctx, life context.Context, relays []string, ev *nip01.Even
 				adhoc, stop = context.WithCancel(life)
 				_ = p.Add(adhoc, key)
 			}
-			c, err := p.Conn(ctx, key, poolAdhocTimeout)
+			c, err := p.SyncedConn(ctx, key, poolAdhocTimeout)
 			if err != nil {
 				if stop != nil {
 					stop()

@@ -144,6 +144,10 @@ type SubscribeRequest struct {
 	// starts again, for events dated in the past (NIP-59 gift wraps are up
 	// to two days back). The repeats it brings are dropped by id.
 	Overlap time.Duration
+	// WaitReady makes Subscribe return only once the subscription is Ready,
+	// or fail with ctx's error (closing it) if ctx ends first: then an
+	// ephemeral event published after Subscribe returns is not missed.
+	WaitReady bool
 }
 
 // RelayEvent is an event and the relay it came from.
@@ -832,7 +836,13 @@ func (r *poolRelay) addSub(s *Subscription) {
 	default:
 	}
 	r.subs[s.id] = s
+	// A relay waiting out its backoff will not answer soon: it does not
+	// hold Ready back.
+	down := r.conn == nil && r.health.Failures > 0
 	r.mu.Unlock()
+	if down {
+		s.relayDone(r.url)
+	}
 	r.req(s)
 }
 
@@ -882,7 +892,7 @@ type Subscription struct {
 	seen      map[string]uint64
 	authTried map[string]bool // relays already asked to authenticate, this connection
 	pending   map[string]bool // relays not done with their stored events yet
-	allDone   chan struct{}   // closed when pending empties
+	allDone   chan struct{}   // closed when pending empties: Ready
 }
 
 // seenPrune is the number of remembered ids above which the old ones go.
@@ -904,6 +914,17 @@ func (p *SharedPool) Subscribe(ctx context.Context, req SubscribeRequest) (*Subs
 	}
 	for _, r := range s.relays {
 		r.addSub(s)
+	}
+	if req.WaitReady {
+		select {
+		case <-s.allDone:
+		case <-ctx.Done():
+			s.Close()
+			return nil, ctx.Err()
+		case <-p.ctx.Done():
+			s.Close()
+			return nil, ErrPoolClosed
+		}
 	}
 	return s, nil
 }
@@ -949,6 +970,14 @@ func (s *Subscription) ID() string { return s.id }
 
 // Events yields the events; it is closed once the subscription ended.
 func (s *Subscription) Events() <-chan RelayEvent { return s.out }
+
+// Ready is closed once every relay of the subscription has registered it
+// (sent EOSE), refused it, or is down: from then on an event a connected
+// relay accepts reaches it. A relay registers a REQ some time after it
+// arrives, so an ephemeral event (a NIP-46 or NIP-47 answer, never
+// stored) published before Ready may be missed. It stays closed after a
+// reconnection, where the pool sends the REQ again before anything else.
+func (s *Subscription) Ready() <-chan struct{} { return s.allDone }
 
 // Done is closed when the subscription ends.
 func (s *Subscription) Done() <-chan struct{} { return s.done }

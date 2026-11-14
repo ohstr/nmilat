@@ -31,6 +31,11 @@ type scriptRelay struct {
 	requireAuth bool
 	// refuse, when set, answers every EVENT with OK false and this message.
 	refuse string
+	// reqDelay registers each REQ (and sends its EOSE) that long after it
+	// arrives, as a relay querying its store first does; ephemeral keeps
+	// no event, so one sent before a REQ registered is gone.
+	reqDelay  time.Duration
+	ephemeral bool
 
 	mu     sync.Mutex
 	events []*nip01.Event
@@ -128,13 +133,20 @@ func newScriptRelay(t *testing.T, r *scriptRelay, tlsOn bool) *scriptRelay {
 					c.send(&wire.ClosedSubscriptionResponse{SubscriptionID: p.SubscriptionID, Message: "auth-required: sign in"})
 					continue
 				}
-				for _, ev := range r.query(p.Filters) {
-					c.send(&wire.EventSubscriptionResponse{SubscriptionID: p.SubscriptionID, Event: ev})
+				register := func() {
+					for _, ev := range r.query(p.Filters) {
+						c.send(&wire.EventSubscriptionResponse{SubscriptionID: p.SubscriptionID, Event: ev})
+					}
+					c.mu.Lock()
+					c.subs[p.SubscriptionID] = p.Filters
+					c.mu.Unlock()
+					c.send(&wire.EOSESubscriptionResponse{SubscriptionID: p.SubscriptionID})
 				}
-				c.send(&wire.EOSESubscriptionResponse{SubscriptionID: p.SubscriptionID})
-				c.mu.Lock()
-				c.subs[p.SubscriptionID] = p.Filters
-				c.mu.Unlock()
+				if r.reqDelay > 0 {
+					time.AfterFunc(r.reqDelay, register)
+				} else {
+					register()
+				}
 			case *wire.ClosePacket:
 				c.mu.Lock()
 				delete(c.subs, p.SubscriptionID)
@@ -163,7 +175,9 @@ func (r *scriptRelay) store(ev *nip01.Event) bool {
 		r.mu.Unlock()
 		return true
 	}
-	r.events = append(r.events, ev)
+	if !r.ephemeral {
+		r.events = append(r.events, ev)
+	}
 	conns := make([]*scriptConn, 0, len(r.conns))
 	for c := range r.conns {
 		conns = append(conns, c)

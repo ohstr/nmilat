@@ -433,8 +433,25 @@ func NewPairing(relays []string, opts ClientOptions) (*Pairing, error) {
 	if err := c.start(); err != nil {
 		return nil, err
 	}
+	// The signer's answer is ephemeral: show the URI once the relays
+	// registered the subscription that catches it, or after pairingReadyWait.
+	t := time.NewTimer(pairingReadyWait)
+	defer t.Stop()
+	select {
+	case <-c.sub.Ready():
+	case <-t.C:
+	}
 	return &Pairing{c: c, uri: uri}, nil
 }
+
+// pairingReadyWait bounds how long NewPairing waits for its relays to
+// register the answer subscription.
+const pairingReadyWait = 5 * time.Second
+
+// Ready is closed once the pairing's relays registered the subscription
+// that catches the signer's answer (or are down): NewPairing waits for it
+// up to 5s, and the URI is best shown after it.
+func (p *Pairing) Ready() <-chan struct{} { return p.c.sub.Ready() }
 
 // URI is the nostrconnect:// string to show.
 func (p *Pairing) URI() string { return p.uri }
@@ -535,6 +552,16 @@ func (c *Client) Call(ctx context.Context, method string, params ...string) (str
 		if err := c.verifyOnce(ctx); err != nil {
 			return "", err
 		}
+	}
+
+	// Answers are ephemeral: one a relay gets before it registered the
+	// answer subscription is lost, so nothing goes out before it is Ready.
+	select {
+	case <-c.sub.Ready():
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-c.done:
+		return "", ErrClosed
 	}
 
 	ev, id, err := nip46.NewRequestEventWith(ctx, c.key, signer, method, params, c.opts.Encryption)

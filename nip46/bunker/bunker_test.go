@@ -98,7 +98,9 @@ func startServer(t *testing.T, cfg ServerConfig) *harness {
 		cancel()
 		<-done
 	})
-	waitConnected(t, srv.RelayStatuses)
+	if err := srv.WaitReady(ctx5(t)); err != nil {
+		t.Fatal(err)
+	}
 	return h
 }
 

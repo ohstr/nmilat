@@ -73,6 +73,7 @@ type Server struct {
 	secret    string
 	secretExp time.Time
 	life      context.Context
+	started   chan struct{} // closed once Run added the relays
 
 	decisionMu sync.Mutex
 	// clientMu guards clientLocks: one per client pubkey with a request in
@@ -153,6 +154,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		relays:       relays,
 		guard:        nip46.NewKeyGuard(guarded, cfg.Guard...),
 		clientLocks:  map[string]*clientLock{},
+		started:      make(chan struct{}),
 	}
 	filter := nip01.NewSubscriptionFilterGroup(&nip01.SubscriptionFilter{
 		Kinds: []int{nip46.KindRequest},
@@ -192,9 +194,24 @@ func (s *Server) Run(ctx context.Context) error {
 			s.cfg.Logf("skipping relay %s: %v", r, err)
 		}
 	}
+	close(s.started)
 	<-ctx.Done()
 	s.pool.Wait()
 	return nil
+}
+
+// WaitReady blocks until Run has started and every relay has registered
+// the server's subscription (or is down), or ctx ends. Requests are ephemeral: one an
+// app sends before its relay registered the subscription is lost, so a
+// server that hands out a bunker:// URI right after Run starts should wait
+// for this first.
+func (s *Server) WaitReady(ctx context.Context) error {
+	select {
+	case <-s.started:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return s.pool.WaitSynced(ctx)
 }
 
 // NewBunkerURI arms a fresh single-use secret, valid for ttl, and returns

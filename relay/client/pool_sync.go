@@ -28,6 +28,10 @@ func (p *Pool) serve(ctx context.Context, key string, conn *Connection) {
 	defer func() {
 		p.mu.Lock()
 		delete(p.conns, key)
+		if p.syncedConns[key] == conn {
+			delete(p.syncedConns, key)
+		}
+		p.signal()
 		p.mu.Unlock()
 	}()
 
@@ -195,6 +199,10 @@ func (p *Pool) synced(key string, conn *Connection) {
 	defer p.mu.Unlock()
 	if rs := p.state[key]; rs != nil {
 		rs.lastEOSE, rs.closed = time.Now(), ""
+	}
+	if p.conns[key] == conn && p.syncedConns[key] != conn {
+		p.syncedConns[key] = conn
+		p.signal()
 	}
 }
 
