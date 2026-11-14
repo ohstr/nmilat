@@ -138,6 +138,46 @@ func WrapSeal(seal *nip01.Event, recipientPubKey string, opts ...WrapOption) (*n
 	return wrap, nil
 }
 
+// WrapSealWith gift-wraps seal to recipientPubKey under wrapKey, a key the
+// caller made for this one wrap and keeps (to sign the wrap's deletion
+// later, as NIP-CP does), as a key object rather than a hex string: wrapKey
+// encrypts the seal to the recipient and signs the wrap. Options are
+// WrapSeal's.
+func WrapSealWith(ctx context.Context, wrapKey Sealer, seal *nip01.Event, recipientPubKey string, opts ...WrapOption) (*nip01.Event, error) {
+	if wrapKey == nil {
+		return nil, errors.New("nip59: no wrap key")
+	}
+	if err := checkPubKey(recipientPubKey); err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(wrapKey.PubKey(), seal.PubKey) {
+		return nil, errors.New("nip59: the wrap key is the seal's author: it would name the sender")
+	}
+	sealJSON, err := json.Marshal(seal)
+	if err != nil {
+		return nil, fmt.Errorf("nip59: marshal seal: %w", err)
+	}
+	content, err := wrapKey.Encrypt(ctx, EncryptionNIP44V2, strings.ToLower(recipientPubKey), string(sealJSON))
+	if err != nil {
+		return nil, fmt.Errorf("nip59: encrypt wrap: %w", err)
+	}
+	cfg := newWrapConfig(opts)
+	wrap := nip01.NewEvent(KindGiftWrap, content)
+	wrap.Tags = [][]string{{"p", strings.ToLower(recipientPubKey)}}
+	if cfg.expiration > 0 {
+		wrap.Tags = append(wrap.Tags, []string{"expiration", strconv.FormatInt(cfg.expiration, 10)})
+	}
+	wrap.PubKey = wrapKey.PubKey()
+	wrap.CreatedAt = cfg.createdAt()
+	if err := wrapKey.Sign(ctx, wrap); err != nil {
+		return nil, fmt.Errorf("nip59: sign wrap: %w", err)
+	}
+	if !strings.EqualFold(wrap.PubKey, wrapKey.PubKey()) {
+		return nil, errors.New("nip59: wrap key signed as another pubkey")
+	}
+	return wrap, nil
+}
+
 // OpenOptions configures Unwrap.
 type OpenOptions struct {
 	// From, when set, lists the hex pubkeys whose seals may be opened. A

@@ -8,6 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `nip59.WrapSealWith`: a gift wrap under a wrap key the caller keeps (to delete the wrap later) given as a key object, as `WrapWithKey` does with a hex key.
 - Adds `relayclient.WithNWCKey` (the NWC connection key as a `keys.Sealer`, so the pairing need carry no secret) and `WithNWCConnectionConfig` (the caller's TLS, headers and dialer for every relay hint), and `PoolNWCClient`, a NIP-47 client whose calls and notifications travel on a caller's `SharedPool`.
 - Adds `nip47.NewRequestEventWith`, `ParseRequestEventWith`, `NewResponseEventWith`, `NewErrorResponseEventWith`, `ParseResponseEventWith`, `NewNotificationEventWith` and `ParseNotificationEventWith`, which encrypt, sign and open NWC events through a `keys.Sealer`, and `PairingInfo.Key`, the connection secret as a `keys.Secret`.
 - Adds `bunker.ClientOptions.Key` (the client's conversation key as a `nip46.Key`, so it never becomes a hex string; `Session.ClientKey` is then empty) and `ClientOptions.Pool` (a caller's `relayclient.SharedPool`, with its TLS, dialer and AUTH signer, in place of the client's own connections).
