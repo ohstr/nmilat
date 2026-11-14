@@ -15,6 +15,8 @@ package nip46
 import (
 	"errors"
 	"net/url"
+
+	"github.com/ohstr/nmilat/keys"
 )
 
 // KindRequest is the event kind for both NIP-46 requests and responses —
@@ -62,8 +64,8 @@ const (
 // Encryption scheme identifiers used in the request/response event's
 // "encryption" tag. Absence of the tag implies EncryptionNIP04, per spec.
 const (
-	EncryptionNIP04   = "nip04"
-	EncryptionNIP44V2 = "nip44_v2"
+	EncryptionNIP04   = keys.SchemeNIP04
+	EncryptionNIP44V2 = keys.SchemeNIP44V2
 )
 
 // Failure modes for the New*/Parse* functions in this package, for callers
@@ -71,7 +73,7 @@ const (
 // message text.
 var (
 	ErrWrongKind             = errors.New("nip46: wrong kind")
-	ErrUnsupportedEncryption = errors.New("nip46: unsupported encryption scheme")
+	ErrUnsupportedEncryption = keys.ErrUnsupportedScheme
 )
 
 // Metadata describes the connecting client application — the

@@ -4,19 +4,16 @@ import (
 	"context"
 	"time"
 
+	"github.com/ohstr/nmilat/keys"
+
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/utils"
 )
 
-// Signer answers NIP-42 AUTH challenges. It has nip46.Signer's shape, so a
-// key in memory (*nip46.LocalKey), a remote signer (bunker.Client) or a
+// Signer answers NIP-42 AUTH challenges: keys.Signer, so a key in memory
+// (*keys.Secret, *nip46.LocalKey), a remote signer (bunker.Client) or a
 // unix-socket one (nipLS.Client) all fit.
-type Signer interface {
-	// PubKey is the signing pubkey, lowercase hex.
-	PubKey() string
-	// Sign sets ev's PubKey, ID and Sig.
-	Sign(ctx context.Context, ev *nip01.Event) error
-}
+type Signer = keys.Signer
 
 // authSignTimeout bounds signing one AUTH event, which may wait on a remote
 // signer.

@@ -8,6 +8,8 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `nip46.NewRequestEventWith`, `NewResponseEventWith`, `NewErrorResponseEventWith`, `ParseRequestEventWith` and `ParseResponseEventWith`: NIP-46 events encrypted, signed and opened through a `Key` instead of a hex private key.
+- Adds `keys`: `Signer` and `Sealer`, the key object nmilat's signing and encrypting APIs take, and `Secret`, an in-memory `Sealer` built from bytes that `Zero` wipes. `nip46.Signer`, `nip46.Key`, `nip46.MessageKeyer` and `relay/client.Signer` are now aliases of them, and `nip46.LocalKey` is built on `Secret`.
 - Adds `nip01.SubscriptionFilter.MatchIgnoringTimestamps`: `Match` without `since` and `until`, for resumed subscriptions and back-dated gift wraps.
 - Adds `ConnectionConfig.TLSClientConfig` and `ConnectionConfig.Dial` (`DialOptions.Header`, `NetDialContext`) to `relay/client`: a relay with a private CA, handshake headers, and a custom dialer (a proxy, Tor, a test listener).
 - Adds `utils.NormalizeRelayURL` and `SameRelayURL`, so a client canonicalizes relay URLs without importing the relay engine. The form is RFC 3986's, as NIP-66 uses: lowercase scheme and host, no default port, an empty path as `/`; `relay.NormalizeRelayURL` now calls it.

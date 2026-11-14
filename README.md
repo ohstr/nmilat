@@ -88,7 +88,8 @@ go get github.com/ohstr/nmilat
 - **`huddle/wire`** — Huddle audio frame codec: per-frame header and relay routing prefix (binary, separate from the Nostr socket)
 - **`huddle/room`** — Huddle audio room: peer registry, routing-identity allocation, and real-time frame fan-out over a transport-agnostic `Sink`
 - **`huddle/wsaudio`** — Huddle audio WebSocket endpoint: NIP-42 handshake, room admission, frame relay, heartbeat
-- **`utils`** — Shared event/key/logging helpers
+- **`keys`** — The key object signing and encrypting APIs take (`Signer`, `Sealer`), and `Secret`, an in-memory key held as bytes and zeroed on demand
+- **`utils`** — Shared event/key/logging helpers, relay URL normalization
 
 NIP packages with relay-side concerns (NIP-22/34/47/48/57/65/88/90/B0/B7) stay
 dependency-free on their own; blank-import their `relayreg` subpackage to
