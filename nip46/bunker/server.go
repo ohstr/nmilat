@@ -301,7 +301,21 @@ func (s *Server) handleEvent(conn *relayclient.Connection, ev *nip01.Event) {
 		return
 	}
 
-	resp, err := s.Handle(s.lifeCtx(), req, encryption)
+	ctx := s.lifeCtx()
+	sendAuth := func(ctx context.Context, call *Call, authURL string) error {
+		ev, err := nip46.NewAuthURLResponseEvent(s.transportKey, call.Client, call.ID, authURL, call.Encryption)
+		if err != nil {
+			return err
+		}
+		if err := ev.Sign(s.transportKey); err != nil {
+			return err
+		}
+		if !conn.Send(ev) {
+			return fmt.Errorf("%w: %s closed", ErrNoRelay, conn.Relay())
+		}
+		return nil
+	}
+	resp, _, err := s.handle(ctx, req, encryption, sendAuth)
 	if err != nil {
 		s.cfg.Logf("could not build a response to %s", req.RequestID)
 		return
@@ -316,8 +330,21 @@ func (s *Server) handleEvent(conn *relayclient.Connection, ev *nip01.Event) {
 // signed response event, encrypted with encryption. The error is only for
 // a response that could not be built. Useful for tests and for carrying
 // requests over another transport.
+//
+// A Call.SendAuthURL made while Handle runs fails: there is no relay to send
+// it on.
 func (s *Server) Handle(ctx context.Context, req *nip46.RequestEvent, encryption string) (*nip01.Event, error) {
-	call := &Call{ID: req.RequestID, Method: req.Method, Params: req.Params, Client: strings.ToLower(req.PubKey), Encryption: encryption}
+	resp, _, err := s.handle(ctx, req, encryption, nil)
+	return resp, err
+}
+
+func (s *Server) newCall(req *nip46.RequestEvent, encryption string) *Call {
+	return &Call{ID: req.RequestID, Method: req.Method, Params: append([]string(nil), req.Params...), Client: strings.ToLower(req.PubKey), Encryption: encryption}
+}
+
+func (s *Server) handle(ctx context.Context, req *nip46.RequestEvent, encryption string, sendAuth func(context.Context, *Call, string) error) (*nip01.Event, *Call, error) {
+	call := s.newCall(req, encryption)
+	call.sendAuth = sendAuth
 	result, err := s.dispatch(ctx, call)
 	s.decide(call, result, err)
 
@@ -328,12 +355,12 @@ func (s *Server) Handle(ctx context.Context, req *nip46.RequestEvent, encryption
 		resp, err = nip46.NewResponseEvent(s.transportKey, call.Client, call.ID, result, encryption)
 	}
 	if err != nil {
-		return nil, err
+		return nil, call, err
 	}
 	if err := resp.Sign(s.transportKey); err != nil {
-		return nil, err
+		return nil, call, err
 	}
-	return resp, nil
+	return resp, call, nil
 }
 
 func (s *Server) lifeCtx() context.Context {

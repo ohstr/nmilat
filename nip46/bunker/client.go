@@ -55,9 +55,40 @@ type ClientOptions struct {
 	Encryption string
 	// OnAuthURL is called when the signer asks the user to open a URL
 	// before it answers (NIP-46 auth challenge). The call keeps waiting.
+	// OnAuthChallenge also says which request it is for.
 	OnAuthURL func(url string)
+	// OnAuthChallenge is called for an auth challenge to a request in
+	// flight, with its id and method; WithAuthHandler sets a handler for
+	// one call's challenges instead. The URL is as the signer sent it:
+	// check it with nip46.ParseAuthURL before showing it.
+	OnAuthChallenge func(AuthChallenge)
 	// Logf receives relay connection messages.
 	Logf func(format string, args ...any)
+}
+
+// AuthChallenge is a signer asking the user to open URL before it answers
+// the request RequestID, a call of Method. The call keeps waiting for the
+// real answer, which comes under the same id.
+type AuthChallenge struct {
+	RequestID string
+	Method    string
+	URL       string
+}
+
+type authHandlerKey struct{}
+
+// WithAuthHandler returns a context whose calls report their auth
+// challenges to f, in place of ClientOptions.OnAuthChallenge: a caller
+// waiting on one request learns of that request's approval URL only.
+func WithAuthHandler(ctx context.Context, f func(AuthChallenge)) context.Context {
+	return context.WithValue(ctx, authHandlerKey{}, f)
+}
+
+// pendingCall is a request in flight.
+type pendingCall struct {
+	method string
+	answer chan *nip46.ResponseEvent
+	onAuth func(AuthChallenge) // nil: ClientOptions.OnAuthChallenge
 }
 
 // Session is what Resume needs to reconnect to a paired signer without a
@@ -89,7 +120,7 @@ type Client struct {
 	mu        sync.Mutex
 	signerPub string
 	userPub   string
-	pending   map[string]chan *nip46.ResponseEvent
+	pending   map[string]*pendingCall
 	closed    bool
 
 	// nostrconnect:// pairing state
@@ -148,7 +179,7 @@ func newClient(signerPub string, relays []string, opts ClientOptions) (*Client, 
 		clientPub:  strings.ToLower(key.PubKey()),
 		relays:     norm,
 		signerPub:  signerPub,
-		pending:    map[string]chan *nip46.ResponseEvent{},
+		pending:    map[string]*pendingCall{},
 		done:       make(chan struct{}),
 		pool:       opts.Pool,
 	}
@@ -382,18 +413,27 @@ func (c *Client) onEvent(ev *nip01.Event) {
 		c.mu.Unlock()
 		return
 	}
-	ch := c.pending[resp.RequestID]
+	p := c.pending[resp.RequestID]
 	c.mu.Unlock()
 
-	if resp.Result == "auth_url" && resp.Error != "" {
+	if u, ok := resp.AuthURL(); ok {
 		if c.opts.OnAuthURL != nil {
-			c.opts.OnAuthURL(resp.Error)
+			c.opts.OnAuthURL(u)
+		}
+		if p != nil {
+			onAuth := p.onAuth
+			if onAuth == nil {
+				onAuth = c.opts.OnAuthChallenge
+			}
+			if onAuth != nil {
+				onAuth(AuthChallenge{RequestID: resp.RequestID, Method: p.method, URL: u})
+			}
 		}
 		return
 	}
-	if ch != nil {
+	if p != nil {
 		select {
-		case ch <- resp:
+		case p.answer <- resp:
 		default:
 		}
 	}
@@ -418,8 +458,9 @@ func (c *Client) Call(ctx context.Context, method string, params ...string) (str
 		return "", err
 	}
 	ch := make(chan *nip46.ResponseEvent, 1)
+	onAuth, _ := ctx.Value(authHandlerKey{}).(func(AuthChallenge))
 	c.mu.Lock()
-	c.pending[id] = ch
+	c.pending[id] = &pendingCall{method: method, answer: ch, onAuth: onAuth}
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()

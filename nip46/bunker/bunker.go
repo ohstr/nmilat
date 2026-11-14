@@ -189,6 +189,24 @@ type Call struct {
 	// Rule optionally names what decided, for the decision hook. A Policy
 	// may set it.
 	Rule string
+
+	sendAuth func(ctx context.Context, call *Call, authURL string) error
+}
+
+// SendAuthURL sends the app an auth challenge for this request (NIP-46
+// auth_url): the URL where the user approves it. A Policy calls it, then
+// blocks until the approval comes and returns its decision as usual; the
+// app keeps waiting for that answer under the same id. authURL must be an
+// http(s) URL (nip46.ErrBadAuthURL). It fails with ErrNoRelay when the
+// request did not come from a relay (Server.Handle) or the relay is gone.
+func (c *Call) SendAuthURL(ctx context.Context, authURL string) error {
+	if _, err := nip46.ParseAuthURL(authURL); err != nil {
+		return err
+	}
+	if c.sendAuth == nil {
+		return fmt.Errorf("%w: the request did not come from a relay", ErrNoRelay)
+	}
+	return c.sendAuth(ctx, c, authURL)
 }
 
 // Encrypts reports a call that lets the app produce ciphertext under the
