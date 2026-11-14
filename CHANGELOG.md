@@ -8,6 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `nip47.NewRequestEventWith`, `ParseRequestEventWith`, `NewResponseEventWith`, `NewErrorResponseEventWith`, `ParseResponseEventWith`, `NewNotificationEventWith` and `ParseNotificationEventWith`, which encrypt, sign and open NWC events through a `keys.Sealer`, and `PairingInfo.Key`, the connection secret as a `keys.Secret`.
 - Adds `bunker.ClientOptions.Key` (the client's conversation key as a `nip46.Key`, so it never becomes a hex string; `Session.ClientKey` is then empty) and `ClientOptions.Pool` (a caller's `relayclient.SharedPool`, with its TLS, dialer and AUTH signer, in place of the client's own connections).
 - Adds `relay/client.SharedPool`: one connection per relay shared by every `Publish`, `Subscribe` and `Fetch`, reconnecting with backoff and jitter. Subscriptions resume from the newest event less an `Overlap` after a reconnect, deliver each relay's events in order and once by id, and wait for a slow reader rather than drop; publications return a `PublishOutcome` per relay, AUTH is answered on demand through a `keys.Signer`, `Accept` admits events, and `Health` reports each relay's state and counters.
 - Adds `nip42.SignAuthEvent` (the AUTH answer signed through a `keys.Signer` at the caller's clock), `ValidateAuthEventAt` (an explicit now) and `VerifyAuthEvent` (tags, window, id and signature; returns the pubkey).
@@ -1037,6 +1038,7 @@ privacy and performance fixes.
 
 ### Fixed
 
+- Fixes `nip47.ParsePairingURI` quoting the whole connection URI, secret included, in its error for a malformed URI.
 - Fixes `relay.NormalizeRelayURL` dropping the brackets of an IPv6 host, which gave a URL no client could dial.
 - Fixes `nip49` writing ncryptsecs no other client opens: it now follows NIP-49 (the key security byte as associated data, the password normalized to NFKC) and passes the spec's test vector. Decoding refuses a `log_n` above `DefaultMaxLogN` (22, adjustable with `WithMaxLogN`) before running scrypt; the deprecated `Decrypt` still opens the old layout.
 - Fixes `SubscriptionFilter.Match` matching a `#x` filter against every tag value: it now looks only at the first value, as NIP-01 and the relay's tag index do, so a relay hint or marker no longer matches. A key with a nil or empty list matches nothing and marshals as `[]`, never `null`.

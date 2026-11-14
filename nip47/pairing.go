@@ -1,10 +1,13 @@
 package nip47
 
 import (
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
 
+	"github.com/ohstr/nmilat/keys"
 	"github.com/ohstr/nmilat/utils"
 )
 
@@ -38,11 +41,37 @@ type PairingInfo struct {
 	Extra        url.Values
 }
 
-// ParsePairingURI parses a nostr+walletconnect:// connection URI.
+// Key returns the connection secret as a keys.Secret, the client key the
+// ...With functions take. The Secret string itself cannot be zeroed: drop
+// the PairingInfo once the key is made.
+func (p *PairingInfo) Key() (*keys.Secret, error) {
+	if err := utils.Validate32Key(p.Secret); err != nil {
+		return nil, errors.New("nip47: pairing secret is not a 32-byte hex key")
+	}
+	sk, err := hex.DecodeString(p.Secret)
+	if err != nil {
+		return nil, errors.New("nip47: pairing secret is not a 32-byte hex key")
+	}
+	defer clear(sk)
+	k, err := keys.NewSecret(sk)
+	if err != nil {
+		return nil, errors.New("nip47: pairing secret is not a valid private key")
+	}
+	return k, nil
+}
+
+// ParsePairingURI parses a nostr+walletconnect:// connection URI. Its errors
+// never quote the secret.
 func ParsePairingURI(uri string) (*PairingInfo, error) {
 	u, err := url.Parse(uri)
 	if err != nil {
-		return nil, fmt.Errorf("invalid pairing uri: %w", err)
+		// url.Parse's error quotes the whole URI, secret included: report
+		// only the reason.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		return nil, fmt.Errorf("invalid pairing uri: %v", err)
 	}
 	if u.Scheme != PairingURIScheme {
 		return nil, fmt.Errorf("invalid pairing uri scheme %q, expected %q", u.Scheme, PairingURIScheme)

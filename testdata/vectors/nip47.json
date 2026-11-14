@@ -257,12 +257,12 @@
     {
       "name": "control character",
       "uri": "nostr+walletconnect://62c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f7?relay=wss://r\u0001&secret=s",
-      "error": "invalid pairing uri: parse \"nostr+walletconnect://62c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f7?relay=wss://r\\x01&secret=s\": net/url: invalid control character in URL"
+      "error": "invalid pairing uri: net/url: invalid control character in URL"
     },
     {
       "name": "not a URI",
       "uri": "%",
-      "error": "invalid pairing uri: parse \"%\": invalid URL escape \"%\""
+      "error": "invalid pairing uri: invalid URL escape \"%\""
     }
   ],
   "info": [

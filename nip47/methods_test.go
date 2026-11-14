@@ -3,10 +3,11 @@ package nip47
 import (
 	"encoding/hex"
 	"encoding/json"
-	"github.com/ohstr/nmilat/nip01"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/ohstr/nmilat/nip01"
 )
 
 // TestGetInfoResult_CircleWalletRoundTrips guards against exactly the bug
