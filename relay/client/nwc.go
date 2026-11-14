@@ -47,6 +47,7 @@ type NWCClient struct {
 	// relays it went to leave unanswered moves on to them (waitAnswer).
 	rest       []*url.URL
 	answerWait time.Duration
+	now        func() time.Time // nil: time.Now
 
 	mu       sync.Mutex
 	subs     map[string]*nwcSub
@@ -58,6 +59,13 @@ type NWCClient struct {
 	extraWG sync.WaitGroup
 
 	doneCh chan struct{}
+}
+
+func (c *NWCClient) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 // NWCOption configures an NWCClient.
@@ -74,6 +82,10 @@ func WithNWCKey(key keys.Sealer) NWCOption { return func(c *NWCClient) { c.key =
 func WithNWCConnectionConfig(cfg *ConnectionConfig) NWCOption {
 	return func(c *NWCClient) { c.connCfg = cfg }
 }
+
+// WithNWCNow sets the clock the client reads: the created_at of its
+// requests, and the start of a notification subscription.
+func WithNWCNow(now func() time.Time) NWCOption { return func(c *NWCClient) { c.now = now } }
 
 // WithAnswerWait sets how long the relays a call went to are given to answer
 // before it also goes to the next hint. 0, the default, shares what is left of
@@ -471,7 +483,7 @@ func (c *NWCClient) Notifications(ctx context.Context, bufSize int) (<-chan *nip
 			WithKinds(nip47.KindNWCNotification, nip47.KindNWCLegacyNotification).
 			WithAuthors(c.walletPubkey).
 			WithTag("p", appPubkey).
-			WithSince(uint64(time.Now().Unix())),
+			WithSince(uint64(c.clock().Unix())),
 	)
 	if !c.conn.SubscribeWithID(subID, filters) {
 		c.stopNotifications(subID)
@@ -616,6 +628,9 @@ func (c *NWCClient) send(ctx context.Context, method string, params any, bufSize
 	}
 	cleanup := func() { c.unregister(subID) }
 
+	if c.now != nil {
+		opts = append([]nip47.RequestOption{nip47.WithNow(c.now)}, opts...)
+	}
 	reqEvent, err := nip47.NewRequestEventWith(ctx, c.key, c.walletPubkey, method, params, c.encryption, opts...)
 	if err != nil {
 		cleanup()

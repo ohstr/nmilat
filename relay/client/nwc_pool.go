@@ -29,6 +29,22 @@ type PoolNWCClient struct {
 	wallet     string
 	relays     []string
 	encryption string
+	now        func() time.Time // nil: time.Now
+}
+
+// WithNow returns a copy of c that reads now for its requests' created_at
+// and the start of its notification subscriptions.
+func (c *PoolNWCClient) WithNow(now func() time.Time) *PoolNWCClient {
+	cp := *c
+	cp.now = now
+	return &cp
+}
+
+func (c *PoolNWCClient) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 // NewPoolNWCClient returns a client to walletPubkey on relays through pool,
@@ -66,6 +82,9 @@ func NewPoolNWCClient(pool *SharedPool, key keys.Sealer, walletPubkey string, re
 // response signed by the wallet arrives, when no relay takes the request
 // (the outcome of each is in the error), or when ctx ends.
 func (c *PoolNWCClient) Call(ctx context.Context, method string, params any, opts ...nip47.RequestOption) (*nip47.ResponseEvent, error) {
+	if c.now != nil {
+		opts = append([]nip47.RequestOption{nip47.WithNow(c.now)}, opts...)
+	}
 	req, err := nip47.NewRequestEventWith(ctx, c.key, c.wallet, method, params, c.encryption, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
@@ -152,7 +171,7 @@ func (c *PoolNWCClient) Notifications(ctx context.Context) (<-chan *nip47.Notifi
 			Kinds:   []int{nip47.KindNWCNotification, nip47.KindNWCLegacyNotification},
 			Authors: []string{c.wallet},
 			Tags:    map[string][]string{"p": {c.key.PubKey()}},
-			Since:   uint64(time.Now().Unix()),
+			Since:   uint64(c.clock().Unix()),
 		}},
 	})
 	if err != nil {

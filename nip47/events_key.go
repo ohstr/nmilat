@@ -29,7 +29,7 @@ func checkEncryption(encryption string) error {
 
 // sealed encrypts plaintext to peer through key and returns the event of
 // kind with the given tags, signed by key.
-func sealed(ctx context.Context, key keys.Sealer, kind int, peer, plaintext, encryption string, tags [][]string) (*nip01.Event, error) {
+func sealed(ctx context.Context, key keys.Sealer, kind int, peer, plaintext, encryption string, tags [][]string, createdAt time.Time) (*nip01.Event, error) {
 	if key == nil {
 		return nil, ErrNoKey
 	}
@@ -40,7 +40,7 @@ func sealed(ctx context.Context, key keys.Sealer, kind int, peer, plaintext, enc
 	if err != nil {
 		return nil, fmt.Errorf("encrypt: %w", err)
 	}
-	ev := &nip01.Event{PubKey: key.PubKey(), CreatedAt: uint64(time.Now().Unix()), Kind: kind, Tags: tags, Content: content}
+	ev := &nip01.Event{PubKey: key.PubKey(), CreatedAt: uint64(createdAt.Unix()), Kind: kind, Tags: tags, Content: content}
 	if err := key.Sign(ctx, ev); err != nil {
 		return nil, fmt.Errorf("sign: %w", err)
 	}
@@ -75,7 +75,7 @@ func NewRequestEventWith(ctx context.Context, key keys.Sealer, walletPubkey, met
 	if o.expirationSet {
 		tags = append(tags, []string{"expiration", strconv.FormatInt(o.expiration, 10)})
 	}
-	ev, err := sealed(ctx, key, KindNWCRequest, walletPubkey, string(plaintext), encryption, tags)
+	ev, err := sealed(ctx, key, KindNWCRequest, walletPubkey, string(plaintext), encryption, tags, o.createdAt())
 	if err != nil {
 		return nil, fmt.Errorf("request: %w", err)
 	}
@@ -132,7 +132,7 @@ func responseEventWith(ctx context.Context, key keys.Sealer, appPubkey string, r
 		tags = append(tags, []string{"encryption", encryption})
 	}
 	tags = append(tags, extraTags...)
-	ev, err := sealed(ctx, key, KindNWCResponse, appPubkey, string(plaintext), encryption, tags)
+	ev, err := sealed(ctx, key, KindNWCResponse, appPubkey, string(plaintext), encryption, tags, time.Now())
 	if err != nil {
 		return nil, fmt.Errorf("response: %w", err)
 	}
@@ -162,7 +162,7 @@ func NewNotificationEventWith(ctx context.Context, key keys.Sealer, appPubkey st
 	if useNIP44 {
 		encryption, kind = EncryptionNIP44V2, KindNWCNotification
 	}
-	ev, err := sealed(ctx, key, kind, appPubkey, string(plaintext), encryption, [][]string{{"p", appPubkey}})
+	ev, err := sealed(ctx, key, kind, appPubkey, string(plaintext), encryption, [][]string{{"p", appPubkey}}, time.Now())
 	if err != nil {
 		return nil, fmt.Errorf("notification: %w", err)
 	}

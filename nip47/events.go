@@ -141,7 +141,7 @@ func NewRequestEvent(appPrivKey, walletPubkey, method string, params any, encryp
 
 	return &nip01.Event{
 		PubKey:    appPubkey,
-		CreatedAt: uint64(time.Now().Unix()),
+		CreatedAt: uint64(o.createdAt().Unix()),
 		Kind:      KindNWCRequest,
 		Tags:      tags,
 		Content:   content,
@@ -398,6 +398,20 @@ type RequestOption func(*requestOptions)
 type requestOptions struct {
 	expiration    int64
 	expirationSet bool
+	now           func() time.Time
+}
+
+func (o *requestOptions) createdAt() time.Time {
+	if o.now != nil {
+		return o.now()
+	}
+	return time.Now()
+}
+
+// WithNow sets the clock the request's created_at is read from, instead of
+// time.Now: a caller's own clock, or a fixed one in tests.
+func WithNow(now func() time.Time) RequestOption {
+	return func(o *requestOptions) { o.now = now }
 }
 
 // WithExpiration adds ["expiration", "<decimal>"] to the request (the NIP-47

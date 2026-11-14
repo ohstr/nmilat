@@ -8,6 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `nip47.WithNow`, the clock a request's `created_at` is read from, and the same clock for the clients: `relayclient.WithNWCNow` and `PoolNWCClient.WithNow`, which also start notification subscriptions from it.
 - Adds `nip49.Parse`, which checks an ncryptsec's structure (version, layout, scrypt cost, key security byte) and returns its `Params` without the password or running scrypt. Adds `ErrUnsupportedVersion`, which an ncryptsec of another version now returns and which still matches `ErrFormat`.
 - Adds `nip59.MarshalRumor`, the rumor JSON a seal encrypts (no `sig`, tags never null), so a caller can measure a rumor before sealing it.
 - Adds `nip19.EncodeSecretKey`, `DecodeSecretKey` and `ParseSecretKey` (an nsec or hex), which take and return a secret key as bytes the caller can zero. They refuse keys out of range with `ErrSecretKey`, whose messages never quote the input.
