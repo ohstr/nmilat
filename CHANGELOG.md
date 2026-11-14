@@ -8,6 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `ConnectionConfig.TLSClientConfig` and `ConnectionConfig.Dial` (`DialOptions.Header`, `NetDialContext`) to `relay/client`: a relay with a private CA, handshake headers, and a custom dialer (a proxy, Tor, a test listener).
 - Adds `utils.NormalizeRelayURL` and `SameRelayURL`, so a client canonicalizes relay URLs without importing the relay engine. The form is RFC 3986's, as NIP-66 uses: lowercase scheme and host, no default port, an empty path as `/`; `relay.NormalizeRelayURL` now calls it.
 - Adds an event-level `nip98` for requests that are not an `*http.Request` (gRPC calls, signed proofs): `Request`, `NewEvent` and `SignEvent` build a deterministic kind 27235 event (an explicit `created_at`, extra tags, no salt), `VerifyEvent` and `VerifyEventAnyPubkey` run `Verify`'s checks on it, and `EncodeEvent`/`DecodeEvent`, `AuthHeader`/`ParseAuthHeader` and `PayloadHash` carry it. `SignEvent` refuses a signer that returns another event (`ErrSigner`).
 - Adds `nip59.WithNow` (the clock a seal's and a wrap's `created_at` are randomized back from, now taken by `Wrap`, `WrapWithKey`, `Seal` and `WrapSeal`) and `RandomizedCreatedAtFrom`. Adds `ErrBadWrap`, `ErrBadSeal` and `ErrBadRumor`, which name the layer an unwrap failed at and also match `ErrNotWrap`; `Unwrap` and `ParseRumor` now return them and `ErrRumorAuthor`.

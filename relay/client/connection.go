@@ -7,8 +7,11 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"net/url"
 	"sync"
 	"time"
@@ -77,6 +80,26 @@ type ConnectionConfig struct {
 	// elsewhere, such as behind a NIP-46 remote signer. Signing gets
 	// authSignTimeout.
 	Signer Signer
+
+	// TLSClientConfig configures a wss:// connection: the roots a relay's
+	// certificate is checked against, a client certificate. Nil uses the
+	// system roots. It is not modified.
+	TLSClientConfig *tls.Config
+
+	// Dial, if set, adds handshake headers and a custom dialer. It is a
+	// pointer so that ConnectionConfig stays comparable with ==.
+	Dial *DialOptions
+}
+
+// DialOptions are the less common parts of dialing a relay.
+type DialOptions struct {
+	// Header is sent with the WebSocket handshake (an Origin, a
+	// User-Agent, an Authorization for a gated relay).
+	Header http.Header
+
+	// NetDialContext, if set, opens the TCP connection in place of the
+	// default dialer: a proxy, Tor, or a test's in-memory listener.
+	NetDialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // AuthState reports the outcome of this connection's NIP-42 handshake, as
@@ -189,13 +212,19 @@ func NewConnection(ctx context.Context, relayURL *url.URL, cfg *ConnectionConfig
 		WriteBufferPool:   wsBufferPool,
 		HandshakeTimeout:  cfg.HandshakeTimeout,
 		EnableCompression: true,
+		TLSClientConfig:   cfg.TLSClientConfig,
+	}
+	var header http.Header
+	if cfg.Dial != nil {
+		d.NetDialContext = cfg.Dial.NetDialContext
+		header = cfg.Dial.Header
 	}
 
 	// DialContext, not Dial: the caller's deadline/cancel must bound the
 	// handshake too, or a relay that accepts and then stays silent holds
 	// the caller for the full HandshakeTimeout regardless.
 	var err error
-	c.conn, _, err = d.DialContext(ctx, relayURL.String(), nil)
+	c.conn, _, err = d.DialContext(ctx, relayURL.String(), header)
 	if err != nil {
 		return nil, NewConnectionError(relayURL, "failed to connect", err)
 	}
