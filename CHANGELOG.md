@@ -8,6 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `bunker.ResumeOffline`, a client for a saved session that asks the signer nothing up front, so an app starts while the signer is down; its first call that uses the user's key confirms the session's user first. Adds `Client.Verify` and `ErrUserMismatch`, which `Resume` now also returns for a signer that signs as another user.
 - Adds `bunker.ServerConfig.Silent` and `Delay`, which drop a relay request unanswered or hold its answer, to test a client against a signer that is down or slow.
 - Adds NIP-46 auth challenges that name their request: `bunker.ClientOptions.OnAuthChallenge` and `WithAuthHandler` (one call's challenges) receive an `AuthChallenge` with the request id, method and URL, and a server `Policy` sends one with `Call.SendAuthURL` before it decides. Adds `nip46.NewAuthURLResponseEvent`, `NewAuthURLResponseEventWith`, `Response.AuthURL` and `ParseAuthURL` (`ErrBadAuthURL` for anything but an http(s) URL).
 - Adds typed LNURL failures to `utils`: `ErrLNURLUnreachable` for a transport failure, a 5xx or a 429, and `*LNURLError` for a refusal or an unusable answer, now returned by `FetchLud16PayResponse`, `ParsePayResponse` and `RequestPayInvoice` (whose failures still match `ErrPayCallbackFailed`). Adds `FetchPayResponse` and `LNURLPayURL` (a Lightning address or a bech32 LNURL, `lightning:` prefix allowed), `CheckLNURLServiceURL`, and the payer's checks `PayResponse.CheckPayRequest`, `CheckAmount` (`ErrAmountOutOfRange`, which `nip57` now shares), `MetadataHash` and `CheckInvoice`.

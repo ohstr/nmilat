@@ -30,6 +30,10 @@ const decryptTimeout = 30 * time.Second
 // ErrClosed means the Client was closed.
 var ErrClosed = errors.New("bunker: client closed")
 
+// ErrUserMismatch is a signer that signs as another user than the session
+// it was resumed for.
+var ErrUserMismatch = errors.New("bunker: the signer signs as another user than the session")
+
 // ClientOptions configure Dial, Resume and NewPairing.
 type ClientOptions struct {
 	// Key is the app's own key for the conversation, as a key object: a
@@ -122,6 +126,10 @@ type Client struct {
 	userPub   string
 	pending   map[string]*pendingCall
 	closed    bool
+	// unverified: userPub comes from a saved session (ResumeOffline) and
+	// the signer has not confirmed it yet.
+	unverified bool
+	verifyMu   sync.Mutex // one Verify at a time
 
 	// nostrconnect:// pairing state
 	pairSecret string
@@ -293,9 +301,80 @@ func Resume(ctx context.Context, s Session, opts ClientOptions) (*Client, error)
 	}
 	if s.UserPubKey != "" && !strings.EqualFold(s.UserPubKey, c.userPub) {
 		_ = c.Close()
-		return nil, fmt.Errorf("bunker: signer now signs as %s, session says %s", c.userPub, s.UserPubKey)
+		return nil, fmt.Errorf("%w: it signs as %s, the session says %s", ErrUserMismatch, c.userPub, s.UserPubKey)
 	}
 	return c, nil
+}
+
+// ResumeOffline is Resume without asking the signer anything: it starts
+// listening on the session's relays and returns at once, so an app starts
+// while the signer or its relays are down. The session's UserPubKey, which
+// must be set, is PubKey until the signer confirms it: the first call that
+// uses the user's key (anything but ping, logout, get_public_key,
+// get_relays and switch_relays) asks get_public_key first and fails with
+// ErrUserMismatch for another user. Verify confirms it at once.
+func ResumeOffline(s Session, opts ClientOptions) (*Client, error) {
+	signer, err := nip46.ParsePubKey(s.SignerPubKey)
+	if err != nil {
+		return nil, fmt.Errorf("bunker: invalid session signer: %w", err)
+	}
+	user, err := nip46.ParsePubKey(s.UserPubKey)
+	if err != nil {
+		return nil, fmt.Errorf("bunker: invalid session user: %w", err)
+	}
+	if opts.Key == nil {
+		opts.ClientKey = s.ClientKey
+	} else if s.ClientKey != "" {
+		return nil, errors.New("bunker: the session has a ClientKey and ClientOptions a Key")
+	}
+	c, err := newClient(signer, s.Relays, opts)
+	if err != nil {
+		return nil, err
+	}
+	c.userPub, c.unverified = user, true
+	if err := c.start(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// Verify asks the signer which user it signs as (get_public_key) and
+// checks it is PubKey, ErrUserMismatch otherwise. A client from Dial,
+// Resume or a pairing is verified already; one from ResumeOffline verifies
+// on its first call that needs it, or here.
+func (c *Client) Verify(ctx context.Context) error {
+	c.verifyMu.Lock()
+	defer c.verifyMu.Unlock()
+	return c.verify(ctx)
+}
+
+func (c *Client) verify(ctx context.Context) error {
+	res, err := c.Call(ctx, nip46.MethodGetPublicKey)
+	if err != nil {
+		return err
+	}
+	pub, err := nip46.ParsePubKey(res)
+	if err != nil {
+		return fmt.Errorf("bunker: signer sent an invalid pubkey: %w", err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.userPub != "" && c.userPub != pub {
+		return fmt.Errorf("%w: it signs as %s, the session says %s", ErrUserMismatch, pub, c.userPub)
+	}
+	c.userPub, c.unverified = pub, false
+	return nil
+}
+
+// needsUser reports a method whose answer depends on the user's key, which
+// an unverified client confirms first.
+func needsUser(method string) bool {
+	switch method {
+	case nip46.MethodPing, nip46.MethodLogout, nip46.MethodGetPublicKey, nip46.MethodGetRelays,
+		nip46.MethodSwitchRelays, nip46.MethodConnect:
+		return false
+	}
+	return true
 }
 
 func (c *Client) fetchUserPub(ctx context.Context) error {
@@ -447,10 +526,15 @@ func (c *Client) Call(ctx context.Context, method string, params ...string) (str
 		c.mu.Unlock()
 		return "", ErrClosed
 	}
-	signer := c.signerPub
+	signer, unverified := c.signerPub, c.unverified
 	c.mu.Unlock()
 	if signer == "" {
 		return "", errors.New("bunker: not paired yet")
+	}
+	if unverified && needsUser(method) {
+		if err := c.verifyOnce(ctx); err != nil {
+			return "", err
+		}
 	}
 
 	ev, id, err := nip46.NewRequestEventWith(ctx, c.key, signer, method, params, c.opts.Encryption)
@@ -494,6 +578,19 @@ func (c *Client) Call(ctx context.Context, method string, params ...string) (str
 	case <-c.done:
 		return "", ErrClosed
 	}
+}
+
+// verifyOnce runs Verify unless a concurrent call already did.
+func (c *Client) verifyOnce(ctx context.Context) error {
+	c.verifyMu.Lock()
+	defer c.verifyMu.Unlock()
+	c.mu.Lock()
+	unverified := c.unverified
+	c.mu.Unlock()
+	if !unverified {
+		return nil
+	}
+	return c.verify(ctx)
 }
 
 // PubKey is the user pubkey the signer signs as.
