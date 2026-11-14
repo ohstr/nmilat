@@ -51,7 +51,12 @@ const maxCreatedAtBackdate = 2 * 24 * time.Hour
 //     has to live inside the encrypted payload (its own expiry plus a nonce the
 //     receiver dedupes), never in created_at.
 func RandomizedCreatedAt() uint64 {
-	now := time.Now()
+	return RandomizedCreatedAtFrom(time.Now())
+}
+
+// RandomizedCreatedAtFrom is RandomizedCreatedAt with now given: a unix
+// timestamp uniformly distributed over [now-2 days, now].
+func RandomizedCreatedAtFrom(now time.Time) uint64 {
 	var buf [8]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		// A failure here would mean the process has no entropy at all. Falling
@@ -64,11 +69,35 @@ func RandomizedCreatedAt() uint64 {
 	return uint64(now.Add(-offset).Unix())
 }
 
-// WrapOption tunes WrapWithKey and WrapSeal.
+// WrapOption tunes Wrap, WrapWithKey, Seal and WrapSeal.
 type WrapOption func(*wrapConfig)
 
 type wrapConfig struct {
 	expiration int64
+	now        func() time.Time
+}
+
+func newWrapConfig(opts []WrapOption) wrapConfig {
+	cfg := wrapConfig{now: time.Now}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	return cfg
+}
+
+// createdAt is a randomized created_at for a seal or a wrap, back from the
+// configured clock.
+func (c wrapConfig) createdAt() uint64 { return RandomizedCreatedAtFrom(c.now()) }
+
+// WithNow sets the clock a seal's and a wrap's created_at are randomized back
+// from (by up to two days), in place of time.Now: for a caller with its own
+// clock, or a test that pins it. A nil now is ignored.
+func WithNow(now func() time.Time) WrapOption {
+	return func(c *wrapConfig) {
+		if now != nil {
+			c.now = now
+		}
+	}
 }
 
 // WithWrapExpiration sets a NIP-40 expiration tag on the gift wrap (never on the
@@ -77,7 +106,10 @@ func WithWrapExpiration(unix int64) WrapOption {
 	return func(c *wrapConfig) { c.expiration = unix }
 }
 
-// Errors of WrapWithKey and UnwrapWithKey.
+// Errors of the wrap and unwrap functions. A failure to open a wrap is
+// ErrNotWrap; ErrBadWrap, ErrBadSeal and ErrBadRumor also match ErrNotWrap
+// and name the layer that failed. ErrRumorAuthor, ErrForeignSender and
+// ErrSignedRumor stand alone.
 var (
 	// ErrSignedRumor is a rumor given to WrapWithKey with a signature: a rumor
 	// travels unsigned, so a leaked copy proves nothing.
@@ -86,6 +118,14 @@ var (
 	ErrRumorAuthor = errors.New("nip59: the rumor's pubkey is not the sender's")
 	// ErrNotWrap is an event that is not a well-formed gift wrap for the key.
 	ErrNotWrap = errors.New("nip59: not a gift wrap this key can open")
+	// ErrBadWrap is a gift wrap that does not verify or open, or holds no
+	// seal: the outer layer failed.
+	ErrBadWrap = fmt.Errorf("%w: bad gift wrap", ErrNotWrap)
+	// ErrBadSeal is a seal that does not verify or open.
+	ErrBadSeal = fmt.Errorf("%w: bad seal", ErrNotWrap)
+	// ErrBadRumor is a seal's plaintext that is not an event, or a rumor
+	// whose id is not its hash.
+	ErrBadRumor = fmt.Errorf("%w: bad rumor", ErrNotWrap)
 )
 
 // Wrap seals payload to the recipient and wraps the seal for publication.
@@ -97,12 +137,13 @@ var (
 // hides the SENDER, not the receiver.
 //
 // recipientPubKeyHex is a 32-byte x-only Nostr pubkey.
-func Wrap(payload *nip01.Event, senderPrivKeyHex, recipientPubKeyHex string) (*nip01.Event, error) {
+func Wrap(payload *nip01.Event, senderPrivKeyHex, recipientPubKeyHex string, opts ...WrapOption) (*nip01.Event, error) {
 	ephemeralPriv, err := btcec.NewPrivateKey()
 	if err != nil {
 		return nil, fmt.Errorf("nip59: ephemeral key: %w", err)
 	}
-	return wrap(payload, senderPrivKeyHex, recipientPubKeyHex, hex.EncodeToString(ephemeralPriv.Serialize()), wrapConfig{})
+	defer ephemeralPriv.Zero()
+	return wrap(payload, senderPrivKeyHex, recipientPubKeyHex, hex.EncodeToString(ephemeralPriv.Serialize()), newWrapConfig(opts))
 }
 
 // WrapWithKey wraps a rumor under wrapPrivHex, a key the caller generated for
@@ -136,11 +177,7 @@ func WrapWithKey(rumor *nip01.Event, senderPriv, recipientPub, wrapPrivHex strin
 	if _, err := utils.ParsePrivateKeyHex(wrapPrivHex); err != nil {
 		return nil, fmt.Errorf("nip59: invalid wrap key: %w", err)
 	}
-	var cfg wrapConfig
-	for _, o := range opts {
-		o(&cfg)
-	}
-	return wrap(&r, senderPriv, recipientPub, wrapPrivHex, cfg)
+	return wrap(&r, senderPriv, recipientPub, wrapPrivHex, newWrapConfig(opts))
 }
 
 func wrap(payload *nip01.Event, senderPrivKeyHex, recipientPubKeyHex, ephemeralPrivHex string, cfg wrapConfig) (*nip01.Event, error) {
@@ -179,7 +216,7 @@ func wrap(payload *nip01.Event, senderPrivKeyHex, recipientPubKeyHex, ephemeralP
 
 	seal := nip01.NewEvent(KindSeal, sealContent)
 	seal.Tags = [][]string{}
-	seal.CreatedAt = RandomizedCreatedAt()
+	seal.CreatedAt = cfg.createdAt()
 	if err := seal.Sign(senderPrivKeyHex); err != nil {
 		return nil, fmt.Errorf("nip59: sign seal: %w", err)
 	}
@@ -210,7 +247,7 @@ func wrap(payload *nip01.Event, senderPrivKeyHex, recipientPubKeyHex, ephemeralP
 	if cfg.expiration > 0 {
 		wrap.Tags = append(wrap.Tags, []string{"expiration", strconv.FormatInt(cfg.expiration, 10)})
 	}
-	wrap.CreatedAt = RandomizedCreatedAt()
+	wrap.CreatedAt = cfg.createdAt()
 	if err := wrap.Sign(ephemeralPrivHex); err != nil {
 		return nil, fmt.Errorf("nip59: sign wrap: %w", err)
 	}
@@ -230,46 +267,47 @@ func UnwrapWithKey(w *nip01.Event, recipientPriv string) (rumor *nip01.Event, se
 		return nil, "", ErrNotWrap
 	}
 	if err := w.Verify(nip01.WithoutPowCheck()); err != nil {
-		return nil, "", fmt.Errorf("%w: wrap: %v", ErrNotWrap, err)
+		return nil, "", fmt.Errorf("%w: %v", ErrBadWrap, err)
 	}
 	priv, err := utils.ParsePrivateKeyHex(recipientPriv)
 	if err != nil {
 		return nil, "", fmt.Errorf("nip59: invalid recipient private key: %w", err)
 	}
+	defer priv.Zero()
 	sealJSON, err := open(priv, w.PubKey, w.Content)
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: wrap: %v", ErrNotWrap, err)
+		return nil, "", fmt.Errorf("%w: %v", ErrBadWrap, err)
 	}
 	var seal nip01.Event
 	if err := json.Unmarshal([]byte(sealJSON), &seal); err != nil {
-		return nil, "", fmt.Errorf("%w: seal: %v", ErrNotWrap, err)
+		return nil, "", fmt.Errorf("%w: %v", ErrBadWrap, err)
 	}
 	if seal.Kind != KindSeal {
-		return nil, "", fmt.Errorf("%w: inner event is kind %d, not a seal", ErrNotWrap, seal.Kind)
+		return nil, "", fmt.Errorf("%w: inner event is kind %d, not a seal", ErrBadWrap, seal.Kind)
 	}
 	if err := seal.Verify(nip01.WithoutPowCheck()); err != nil {
-		return nil, "", fmt.Errorf("%w: seal: %v", ErrNotWrap, err)
+		return nil, "", fmt.Errorf("%w: %v", ErrBadSeal, err)
 	}
 	rumorJSON, err := open(priv, seal.PubKey, seal.Content)
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: seal: %v", ErrNotWrap, err)
+		return nil, "", fmt.Errorf("%w: %v", ErrBadSeal, err)
 	}
 	var r nip01.Event
 	if err := json.Unmarshal([]byte(rumorJSON), &r); err != nil {
-		return nil, "", fmt.Errorf("%w: rumor: %v", ErrNotWrap, err)
+		return nil, "", fmt.Errorf("%w: %v", ErrBadRumor, err)
 	}
 	if r.PubKey != seal.PubKey {
 		return nil, seal.PubKey, ErrRumorAuthor
 	}
 	id, err := r.HashID()
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: rumor: %v", ErrNotWrap, err)
+		return nil, "", fmt.Errorf("%w: %v", ErrBadRumor, err)
 	}
 	want := hex.EncodeToString(id)
 	if r.ID == "" {
 		r.ID = want
 	} else if r.ID != want {
-		return nil, "", fmt.Errorf("%w: rumor id does not match its content", ErrNotWrap)
+		return nil, "", fmt.Errorf("%w: rumor id does not match its content", ErrBadRumor)
 	}
 	return &r, seal.PubKey, nil
 }
@@ -287,5 +325,6 @@ func open(priv *btcec.PrivateKey, senderPubHex, payload string) (string, error) 
 	if err != nil {
 		return "", err
 	}
+	defer clear(key)
 	return nip44.Decrypt(payload, key)
 }

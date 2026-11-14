@@ -8,6 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `nip59.WithNow` (the clock a seal's and a wrap's `created_at` are randomized back from, now taken by `Wrap`, `WrapWithKey`, `Seal` and `WrapSeal`) and `RandomizedCreatedAtFrom`. Adds `ErrBadWrap`, `ErrBadSeal` and `ErrBadRumor`, which name the layer an unwrap failed at and also match `ErrNotWrap`; `Unwrap` and `ParseRumor` now return them and `ErrRumorAuthor`.
 - Adds `nip49.EncryptKey` and `DecryptKey`, which take and return the secret key as bytes the caller can zero, with the scrypt cost and `KeySecurity` byte chosen by the caller.
 - Adds `nip44.ConversationKey` (a parsed key and a hex pubkey) and `Keys.Zero`. `GenerateConversationKey` now zeroes the ECDH shared secret, and `Encrypt`, `Decrypt` and the hex helpers zero their message keys, padded plaintext and conversation key after use.
 - Adds `nip04.SharedSecret`, `EncryptShared` and `DecryptShared`: NIP-04 from a parsed key or a 32-byte shared secret the caller can zero, instead of hex-string keys only. `Encrypt` and `Decrypt` now zero the secret they derive.
