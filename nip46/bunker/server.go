@@ -283,7 +283,7 @@ func (s *Server) AcceptNostrconnectSchema(ctx context.Context, schema *nip46.Nos
 
 // handleEvent verifies, decrypts and answers one request event.
 func (s *Server) handleEvent(conn *relayclient.Connection, ev *nip01.Event) {
-	if err := ev.Verify(); err != nil {
+	if err := ev.Verify(nip01.WithoutPowCheck()); err != nil { // a request has no proof-of-work meaning
 		s.cfg.Logf("dropped unverifiable event %s", short(ev.ID))
 		return
 	}

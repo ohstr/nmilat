@@ -1048,6 +1048,7 @@ privacy and performance fixes.
 
 ### Fixed
 
+- Fixes `bunker.Client.Sign` refusing a correctly signed event whose nonce tag names a proof-of-work target not yet met: the client and server check NIP-46 events and signed results with `nip01.WithoutPowCheck`, as nonce tags carry no meaning there.
 - Fixes `bunker.ParseURI` errors quoting the URI, pairing secret included, when it does not parse.
 - Fixes `utils.GetLud16URL` building an https URL for an `.onion` Lightning address, which LUD-16 reaches over http, and `DecodeLNURL` refusing an `.onion` URL with a port.
 - Fixes `nip47.ParsePairingURI` quoting the whole connection URI, secret included, in its error for a malformed URI. (50dc455)

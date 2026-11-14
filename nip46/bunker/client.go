@@ -353,7 +353,9 @@ func (p *Pairing) Close() error { return p.c.Close() }
 // onEvent routes one response to its waiting call.
 func (c *Client) onEvent(ev *nip01.Event) {
 	// A caller's pool may admit unsigned events of its own: check here too.
-	if err := ev.Verify(); err != nil {
+	// A kind 24133 answer has no proof-of-work meaning, so a nonce tag on
+	// it is not checked.
+	if err := ev.Verify(nip01.WithoutPowCheck()); err != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(c.life, decryptTimeout)
@@ -527,7 +529,9 @@ func (c *Client) Sign(ctx context.Context, ev *nip01.Event) error {
 	if err := json.Unmarshal([]byte(result), &signed); err != nil {
 		return fmt.Errorf("bunker: malformed signed event: %w", err)
 	}
-	if err := signed.Verify(); err != nil {
+	// The signature is checked, not a nonce tag's target: proof of work is
+	// the caller's to mine and check, not the signer's.
+	if err := signed.Verify(nip01.WithoutPowCheck()); err != nil {
 		return fmt.Errorf("bunker: signer returned an invalid event: %w", err)
 	}
 	if signed.Kind != draft.Kind || signed.Content != draft.Content || signed.CreatedAt != draft.CreatedAt ||
