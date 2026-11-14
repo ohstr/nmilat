@@ -13,6 +13,7 @@ import (
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/nip44"
 	"github.com/ohstr/nmilat/nip46"
+	"github.com/ohstr/nmilat/nip46/internal/unchecked"
 	relayclient "github.com/ohstr/nmilat/relay/client"
 	"github.com/ohstr/nmilat/utils"
 )
@@ -339,8 +340,12 @@ func (s *Server) handleEvent(conn *relayclient.Connection, ev *nip01.Event) {
 	if s.cfg.Silent != nil && s.cfg.Silent(s.newCall(req, encryption)) {
 		return
 	}
-	sendAuth := func(ctx context.Context, call *Call, authURL string) error {
-		ev, err := nip46.NewAuthURLResponseEvent(s.transportKey, call.Client, call.ID, authURL, call.Encryption)
+	sendAuth := func(ctx context.Context, call *Call, authURL string, check bool) error {
+		build := nip46.NewAuthURLResponseEvent
+		if !check {
+			build = unchecked.AuthURLResponseEvent
+		}
+		ev, err := build(s.transportKey, call.Client, call.ID, authURL, call.Encryption)
 		if err != nil {
 			return err
 		}
@@ -392,7 +397,7 @@ func (s *Server) newCall(req *nip46.RequestEvent, encryption string) *Call {
 	return &Call{ID: req.RequestID, Method: req.Method, Params: append([]string(nil), req.Params...), Client: strings.ToLower(req.PubKey), Encryption: encryption}
 }
 
-func (s *Server) handle(ctx context.Context, req *nip46.RequestEvent, encryption string, sendAuth func(context.Context, *Call, string) error) (*nip01.Event, *Call, error) {
+func (s *Server) handle(ctx context.Context, req *nip46.RequestEvent, encryption string, sendAuth func(context.Context, *Call, string, bool) error) (*nip01.Event, *Call, error) {
 	call := s.newCall(req, encryption)
 	call.sendAuth = sendAuth
 	result, err := s.dispatch(ctx, call)

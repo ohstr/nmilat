@@ -7,7 +7,14 @@ import (
 	"strings"
 
 	"github.com/ohstr/nmilat/nip01"
+	"github.com/ohstr/nmilat/nip46/internal/unchecked"
 )
+
+func init() {
+	unchecked.AuthURLResponseEvent = func(senderPrivKey, recipientPubkey, requestID, authURL, encryption string) (*nip01.Event, error) {
+		return buildResponseEvent(senderPrivKey, recipientPubkey, Response{RequestID: requestID, Result: ResultAuthURL, Error: authURL}, encryption)
+	}
+}
 
 // ResultAuthURL is the result of a response that is an auth challenge: its
 // error field carries the URL the user must open before the signer

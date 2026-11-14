@@ -8,6 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `nip46/bunker/bunkertest.SendAuthURL`, which sends an auth challenge `Call.SendAuthURL` would refuse, such as a `javascript:` URL, so a test builds a misbehaving signer on `bunker.Server` to prove its client refuses it. `Call.SendAuthURL` and the `nip46` builders stay strict.
 - Adds `relayclient.Subscription.Ready` (every relay registered the subscription, refused it or is down) and `SubscribeRequest.WaitReady`, and `Pool.SyncedConn` and `WaitSynced`, so an ephemeral event published afterwards is not lost to a relay that registers a REQ late. Adds `bunker.Server.WaitReady` and `Pairing.Ready`. (9b2d806)
 - Adds `bunker.ResumeOffline`, a client for a saved session that asks the signer nothing up front, so an app starts while the signer is down; its first call that uses the user's key confirms the session's user first. Adds `Client.Verify` and `ErrUserMismatch`, which `Resume` now also returns for a signer that signs as another user. (d71b71b)
 - Adds `bunker.ServerConfig.Silent` and `Delay`, which drop a relay request unanswered or hold its answer, to test a client against a signer that is down or slow. (b216f78)

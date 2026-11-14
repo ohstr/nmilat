@@ -38,6 +38,7 @@ import (
 
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/nip46"
+	"github.com/ohstr/nmilat/nip46/internal/unchecked"
 	relayclient "github.com/ohstr/nmilat/relay/client"
 	"github.com/ohstr/nmilat/utils"
 )
@@ -190,7 +191,7 @@ type Call struct {
 	// may set it.
 	Rule string
 
-	sendAuth func(ctx context.Context, call *Call, authURL string) error
+	sendAuth func(ctx context.Context, call *Call, authURL string, check bool) error
 }
 
 // SendAuthURL sends the app an auth challenge for this request (NIP-46
@@ -203,10 +204,21 @@ func (c *Call) SendAuthURL(ctx context.Context, authURL string) error {
 	if _, err := nip46.ParseAuthURL(authURL); err != nil {
 		return err
 	}
+	return c.sendAuthURL(ctx, authURL, true)
+}
+
+func (c *Call) sendAuthURL(ctx context.Context, authURL string, check bool) error {
 	if c.sendAuth == nil {
 		return fmt.Errorf("%w: the request did not come from a relay", ErrNoRelay)
 	}
-	return c.sendAuth(ctx, c, authURL)
+	return c.sendAuth(ctx, c, authURL, check)
+}
+
+func init() {
+	// bunkertest's misbehaving signer sends what SendAuthURL refuses.
+	unchecked.SendAuthURL = func(ctx context.Context, call any, authURL string) error {
+		return call.(*Call).sendAuthURL(ctx, authURL, false)
+	}
 }
 
 // Encrypts reports a call that lets the app produce ciphertext under the
