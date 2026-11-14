@@ -8,6 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `nip49.EncryptKey` and `DecryptKey`, which take and return the secret key as bytes the caller can zero, with the scrypt cost and `KeySecurity` byte chosen by the caller.
 - Adds `nip44.ConversationKey` (a parsed key and a hex pubkey) and `Keys.Zero`. `GenerateConversationKey` now zeroes the ECDH shared secret, and `Encrypt`, `Decrypt` and the hex helpers zero their message keys, padded plaintext and conversation key after use.
 - Adds `nip04.SharedSecret`, `EncryptShared` and `DecryptShared`: NIP-04 from a parsed key or a 32-byte shared secret the caller can zero, instead of hex-string keys only. `Encrypt` and `Decrypt` now zero the secret they derive.
 - Adds `utils.GenerateSecretKey` (32 raw bytes), `GeneratePrivateKey` (hex), `ParsePrivateKey` (range-checked bytes), `PublicKeyHex` and `IsValidPublicKey`, a strict check for a lowercase x-only pubkey on the curve; and `nip01.Event.SignWithKey`, which signs with a parsed key so a secret held as bytes never becomes a string.
@@ -1024,6 +1025,7 @@ privacy and performance fixes.
 
 ### Fixed
 
+- Fixes `nip49` writing ncryptsecs no other client opens: it now follows NIP-49 (the key security byte as associated data, the password normalized to NFKC) and passes the spec's test vector. Decoding refuses a `log_n` above `DefaultMaxLogN` (22, adjustable with `WithMaxLogN`) before running scrypt; the deprecated `Decrypt` still opens the old layout.
 - Fixes `SubscriptionFilter.Match` matching a `#x` filter against every tag value: it now looks only at the first value, as NIP-01 and the relay's tag index do, so a relay hint or marker no longer matches. A key with a nil or empty list matches nothing and marshals as `[]`, never `null`.
 - Fixes `nip01.Event` marshalling nil `Tags` as `"tags":null`, which relays may refuse: it now writes `[]`, as NIP-01 defines tags as an array. Ids are unchanged.
 - Fixes a private-transport item whose `params` is present but not an object (a literal `null`, string, number or array) being accepted at I1 and hashed inconsistently with the absent/empty `{}` case; such an item is now refused at serve and build time, closing a cross-implementation `ph`-mismatch that would be answered with an information-free omission. ([#252](https://github.com/ohstr/nmilat/pull/252))
