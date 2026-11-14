@@ -8,7 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
-- Adds `relayclient.Subscription.Ready` (every relay registered the subscription, refused it or is down) and `SubscribeRequest.WaitReady`, and `Pool.SyncedConn` and `WaitSynced`, so an ephemeral event published afterwards is not lost to a relay that registers a REQ late. Adds `bunker.Server.WaitReady` and `Pairing.Ready`.
+- Adds `relayclient.Subscription.Ready` (every relay registered the subscription, refused it or is down) and `SubscribeRequest.WaitReady`, and `Pool.SyncedConn` and `WaitSynced`, so an ephemeral event published afterwards is not lost to a relay that registers a REQ late. Adds `bunker.Server.WaitReady` and `Pairing.Ready`. (9b2d806)
 - Adds `bunker.ResumeOffline`, a client for a saved session that asks the signer nothing up front, so an app starts while the signer is down; its first call that uses the user's key confirms the session's user first. Adds `Client.Verify` and `ErrUserMismatch`, which `Resume` now also returns for a signer that signs as another user. (d71b71b)
 - Adds `bunker.ServerConfig.Silent` and `Delay`, which drop a relay request unanswered or hold its answer, to test a client against a signer that is down or slow. (b216f78)
 - Adds NIP-46 auth challenges that name their request: `bunker.ClientOptions.OnAuthChallenge` and `WithAuthHandler` (one call's challenges) receive an `AuthChallenge` with the request id, method and URL, and a server `Policy` sends one with `Call.SendAuthURL` before it decides. Adds `nip46.NewAuthURLResponseEvent`, `NewAuthURLResponseEventWith`, `Response.AuthURL` and `ParseAuthURL` (`ErrBadAuthURL` for anything but an http(s) URL). (795dde1)
@@ -1052,7 +1052,7 @@ privacy and performance fixes.
 
 ### Fixed
 
-- Fixes NIP-46 and NIP-47 answers lost to a relay that had not yet registered the answer subscription: `bunker.Client` sends nothing before its subscription is `Ready` and `NewPairing` waits for it, the bunker server answers a `nostrconnect://` URI only on a synced connection, and `PoolNWCClient` subscribes with `WaitReady`.
+- Fixes NIP-46 and NIP-47 answers lost to a relay that had not yet registered the answer subscription: `bunker.Client` sends nothing before its subscription is `Ready` and `NewPairing` waits for it, the bunker server answers a `nostrconnect://` URI only on a synced connection, and `PoolNWCClient` subscribes with `WaitReady`. (9b2d806)
 - Fixes `bunker.Client.Sign` refusing a correctly signed event whose nonce tag names a proof-of-work target not yet met: the client and server check NIP-46 events and signed results with `nip01.WithoutPowCheck`, as nonce tags carry no meaning there. (a6403dd)
 - Fixes `bunker.ParseURI` errors quoting the URI, pairing secret included, when it does not parse. (f64c2b0)
 - Fixes `utils.GetLud16URL` building an https URL for an `.onion` Lightning address, which LUD-16 reaches over http, and `DecodeLNURL` refusing an `.onion` URL with a port. (5b4deaa)
