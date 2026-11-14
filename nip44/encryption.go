@@ -47,9 +47,14 @@ var (
 )
 
 // GenerateConversationKey computes the conversation key using HKDF-SHA256-Extract
-// derived from the secp256k1 shared secret X coordinate.
+// derived from the secp256k1 shared secret X coordinate. The shared secret is
+// zeroed before this returns; zero the returned key with clear once done.
 func GenerateConversationKey(privKey *btcec.PrivateKey, pubKey *btcec.PublicKey) ([]byte, error) {
+	if privKey == nil || pubKey == nil {
+		return nil, errors.New("nip44: nil key")
+	}
 	sharedSecret := btcec.GenerateSharedSecret(privKey, pubKey)
+	defer clear(sharedSecret)
 
 	salt := []byte("nip44-v2")
 	// NIP-44 v2 uses ONLY the HKDF-Extract step for the conversation key.
@@ -94,7 +99,11 @@ func encryptWithNonce(plaintext string, conversationKey, nonce []byte) (string, 
 		return "", err
 	}
 
+	keys := Keys{ChaChaKey: chachaKey, ChaChaNonce: chachaNonce, HMACKey: hmacKey}
+	defer keys.Zero()
+
 	padded := pad(plaintext)
+	defer clear(padded)
 	ciphertext := make([]byte, len(padded))
 	cipher, err := chacha20.NewUnauthenticatedCipher(chachaKey, chachaNonce)
 	if err != nil {
@@ -124,6 +133,7 @@ func Decrypt(payload string, conversationKey []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer keys.Zero()
 	return p.open(keys)
 }
 
@@ -133,6 +143,14 @@ type Keys struct {
 	ChaChaKey   []byte // 32 bytes
 	ChaChaNonce []byte // 12 bytes
 	HMACKey     []byte // 32 bytes
+}
+
+// Zero overwrites the keys in place. Keys returned by MessageKeys are the
+// caller's to zero once used.
+func (k *Keys) Zero() {
+	clear(k.ChaChaKey)
+	clear(k.ChaChaNonce)
+	clear(k.HMACKey)
 }
 
 type keysJSON struct {
@@ -220,10 +238,12 @@ func (p payload) keys(conversationKey []byte) (Keys, error) {
 	if err != nil {
 		return Keys{}, err
 	}
+	keys := Keys{ChaChaKey: chachaKey, ChaChaNonce: chachaNonce, HMACKey: hmacKey}
 	if !hmac.Equal(hmacAad(hmacKey, p.ciphertext, p.nonce), p.mac) {
+		keys.Zero()
 		return Keys{}, ErrInvalidMAC
 	}
-	return Keys{ChaChaKey: chachaKey, ChaChaNonce: chachaNonce, HMACKey: hmacKey}, nil
+	return keys, nil
 }
 
 // open decrypts and unpads; the MAC must already be checked.
@@ -234,6 +254,7 @@ func (p payload) open(keys Keys) (string, error) {
 		return "", err
 	}
 	cipher.XORKeyStream(padded, p.ciphertext)
+	defer clear(padded)
 	return unpad(padded)
 }
 

@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"fmt"
 
+	btcec "github.com/flokiorg/go-flokicoin/crypto"
 	"github.com/flokiorg/go-flokicoin/crypto/schnorr"
 	"github.com/ohstr/nmilat/utils"
 )
@@ -15,7 +16,17 @@ func ConversationKeyHex(privKeyHex, pubKeyHex string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid private key: %w", err)
 	}
+	defer priv.Zero()
+	return ConversationKey(priv, pubKeyHex)
+}
 
+// ConversationKey derives the NIP-44 conversation key between priv and a hex
+// x-only Nostr public key. priv is not retained; zero the returned key with
+// clear once done.
+func ConversationKey(priv *btcec.PrivateKey, pubKeyHex string) ([]byte, error) {
+	if priv == nil {
+		return nil, fmt.Errorf("invalid private key: nil")
+	}
 	pubBytes, err := hex.DecodeString(pubKeyHex)
 	if err != nil {
 		return nil, fmt.Errorf("invalid public key: %w", err)
@@ -38,6 +49,7 @@ func EncryptHex(plaintext, privKeyHex, pubKeyHex string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer clear(key)
 	return Encrypt(plaintext, key)
 }
 
@@ -47,5 +59,6 @@ func DecryptHex(payload, privKeyHex, pubKeyHex string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer clear(key)
 	return Decrypt(payload, key)
 }

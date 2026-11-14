@@ -8,6 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `nip44.ConversationKey` (a parsed key and a hex pubkey) and `Keys.Zero`. `GenerateConversationKey` now zeroes the ECDH shared secret, and `Encrypt`, `Decrypt` and the hex helpers zero their message keys, padded plaintext and conversation key after use.
 - Adds `nip04.SharedSecret`, `EncryptShared` and `DecryptShared`: NIP-04 from a parsed key or a 32-byte shared secret the caller can zero, instead of hex-string keys only. `Encrypt` and `Decrypt` now zero the secret they derive.
 - Adds `utils.GenerateSecretKey` (32 raw bytes), `GeneratePrivateKey` (hex), `ParsePrivateKey` (range-checked bytes), `PublicKeyHex` and `IsValidPublicKey`, a strict check for a lowercase x-only pubkey on the curve; and `nip01.Event.SignWithKey`, which signs with a parsed key so a secret held as bytes never becomes a string.
 - Adds NIP-CASH Pre-Authorisation grants (proposed): a bill holder signs a kind-23200 grant (`transport.BuildGrant`/`VerifyGrant`) delegating one method to another key, scoped by target, hub and an optional amount cap, single-use flag and its own expiry. `nipcash.BySigningGrant` then builds transport items that carry the grant in place of a bill proof, accepted only while the item's slice proof is signed by the named delegate. ([#249](https://github.com/ohstr/nmilat/pull/249))
