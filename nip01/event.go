@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -24,6 +25,20 @@ type Event struct {
 	Tags      [][]string `json:"tags"`
 	Content   string     `json:"content"`
 	Sig       string     `json:"sig"`
+}
+
+// MarshalJSON writes nil Tags as [] rather than null: NIP-01 defines tags as
+// an array, and relays may refuse an event whose tags is null. The id is
+// unaffected, since Serialize already writes nil tags as [].
+//
+// A value receiver, so an Event marshalled by value (a field or slice element)
+// gets the same treatment.
+func (ev Event) MarshalJSON() ([]byte, error) {
+	type alias Event
+	if ev.Tags == nil {
+		ev.Tags = [][]string{}
+	}
+	return json.Marshal(alias(ev))
 }
 
 // NewEvent builds an unsigned event. Sign() derives and overwrites PubKey
