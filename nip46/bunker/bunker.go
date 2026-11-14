@@ -239,12 +239,16 @@ func (c *Call) Decrypts() bool {
 // secret (NewBunkerURI); a nostrconnect:// pairing (AcceptNostrconnect) is
 // the operator's own decision and does not.
 //
-// Requests from one client (Call.Client) reach Authorize one at a time, each
-// held until its operation is done, so a policy's per-client state (a quota,
-// a one-time approval) is checked and spent atomically. Requests from
-// different clients run concurrently, so a prompt for one app never blocks
-// another; a policy that shares state across clients, such as one quota for
-// every app, must synchronise it itself.
+// Requests reach Authorize concurrently, also those of one client
+// (Call.Client): NIP-46 requests carry ids and are answered independently, so
+// a sign_event held for approval never blocks the app's pings or other
+// requests, nor another app's. A policy must therefore synchronise its own
+// state, per client as well as shared; one that checks and spends (a quota, a
+// one-time approval) does both under one lock, reserving before it blocks.
+// The exception is a client's session steps, connect and logout: they reach
+// Authorize one at a time per client, each held until its operation is done,
+// though other requests run beside them. Arrival order is never guaranteed:
+// requests over relays may come in any order.
 //
 // A policy that tells encryption from decryption asks Call.Encrypts and
 // Call.Decrypts: nip44_message_keys reports both.

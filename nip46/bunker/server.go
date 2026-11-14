@@ -76,8 +76,8 @@ type Server struct {
 	started   chan struct{} // closed once Run added the relays
 
 	decisionMu sync.Mutex
-	// clientMu guards clientLocks: one per client pubkey with a request in
-	// flight, serializing that client's authorize -> operation.
+	// clientMu guards clientLocks: one per client pubkey with a session
+	// step (connect, logout) in flight, serializing that client's steps.
 	clientMu    sync.Mutex
 	clientLocks map[string]*clientLock
 }
@@ -454,7 +454,7 @@ type clientLock struct {
 	users int
 }
 
-// lockClient waits until no other request of client runs authorize ->
+// lockClient waits until no other session step of client runs authorize ->
 // operation, or ctx ends. unlock releases it.
 func (s *Server) lockClient(ctx context.Context, client string) (unlock func(), err error) {
 	s.clientMu.Lock()
@@ -481,14 +481,22 @@ func (s *Server) lockClient(ctx context.Context, client string) (unlock func(), 
 	}
 }
 
-// authorized runs the policy, then do, one request of the calling client at
-// a time; other clients' requests run concurrently.
+// sessionStep reports a request that sets up or ends a client's session.
+func sessionStep(method string) bool {
+	return method == nip46.MethodConnect || method == nip46.MethodLogout
+}
+
+// authorized runs the policy, then do. Requests run concurrently, also a
+// client's own, except its session steps (connect, logout), which run one
+// at a time per client.
 func (s *Server) authorized(ctx context.Context, call *Call, do func() (string, error)) (string, error) {
-	unlock, err := s.lockClient(ctx, call.Client)
-	if err != nil {
-		return "", err
+	if sessionStep(call.Method) {
+		unlock, err := s.lockClient(ctx, call.Client)
+		if err != nil {
+			return "", err
+		}
+		defer unlock()
 	}
-	defer unlock()
 	if err := s.cfg.Policy.Authorize(ctx, call); err != nil {
 		return "", nip46.AsRefusal(err)
 	}

@@ -712,6 +712,7 @@ privacy and performance fixes.
 
 ### Changed
 
+- Changes `bunker.Server` to run one app's requests concurrently, so a request its `Policy` holds for approval no longer blocks the app's other requests; only a client's connect and logout still reach the policy one at a time. A policy must now synchronise its own per-client state, such as a quota.
 - Changes `bunker.ParseURI` (and so `Dial`) to refuse a relay that is not a ws:// or wss:// URL, or has no scheme, instead of skipping it or reading it as wss://, and a signer key not on the curve. Every refusal wraps the new `ErrInvalidURI`. (f64c2b0)
 - Changes `NewNWCClient` to refuse a pairing whose secret is not a valid key when no `WithNWCKey` is given, instead of failing every call later. (c772dd4)
 - Changes `bunker.Client` to run on a `relayclient.SharedPool`: a request is sent after the answer subscription on each connection, a call fails with `ErrNoRelay` naming each relay's answer when none takes the request, and answers are deduplicated across relays. (f2899a7)

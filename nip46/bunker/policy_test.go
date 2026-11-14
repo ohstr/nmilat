@@ -56,23 +56,6 @@ func handleFrom(t *testing.T, ctx context.Context, srv *Server, appPriv, method 
 	return parsed
 }
 
-// quota allows limit calls of method, with a gap between check and spend
-// that a racing request would slip through without the server's lock.
-func quota(method string, limit int32) Policy {
-	var used atomic.Int32
-	return PolicyFunc(func(_ context.Context, c *Call) error {
-		if c.Method != method {
-			return nil
-		}
-		if used.Load() >= limit {
-			return nip46.Deny("quota spent")
-		}
-		time.Sleep(20 * time.Millisecond)
-		used.Add(1)
-		return nil
-	})
-}
-
 // concurrentEncrypts sends n encrypts at once from the client appPriv and
 // counts those allowed.
 func concurrentEncrypts(t *testing.T, srv *Server, appPriv string, n int) int32 {
@@ -93,25 +76,79 @@ func concurrentEncrypts(t *testing.T, srv *Server, appPriv string, n int) int32 
 	return ok.Load()
 }
 
-// A client's quota is spent once per request, also under concurrent
-// requests from that client; a quota that covers them all lets them all
-// through.
-func TestPolicyQuotaSpentOnce(t *testing.T) {
-	if got := concurrentEncrypts(t, policyServer(t, quota(nip46.MethodNIP44Encrypt, 1)), peerPriv, 2); got != 1 {
-		t.Fatalf("encrypts allowed with a quota of 1: %d", got)
+// One client's requests reach the policy together: each of n waits in
+// Authorize until all n are there.
+func TestPolicyClientRequestsConcurrent(t *testing.T) {
+	const n = 3
+	var arrived sync.WaitGroup
+	arrived.Add(n)
+	all := make(chan struct{})
+	go func() { arrived.Wait(); close(all) }()
+	srv := policyServer(t, PolicyFunc(func(_ context.Context, c *Call) error {
+		arrived.Done()
+		select {
+		case <-all:
+			return nil
+		case <-time.After(2 * time.Second):
+			return nip46.Deny("requests reached the policy one at a time")
+		}
+	}))
+	if got := concurrentEncrypts(t, srv, peerPriv, n); got != n {
+		t.Fatalf("encrypts allowed: %d of %d", got, n)
 	}
-	if got := concurrentEncrypts(t, policyServer(t, quota(nip46.MethodNIP44Encrypt, 3)), peerPriv, 3); got != 3 {
-		t.Fatalf("encrypts allowed with a quota of 3: %d", got)
+}
+
+// A client's session steps reach the policy one at a time, while its other
+// requests run beside them.
+func TestPolicySessionStepsSerialised(t *testing.T) {
+	var in, most atomic.Int32
+	release := make(chan struct{})
+	srv := policyServer(t, PolicyFunc(func(_ context.Context, c *Call) error {
+		if c.Method != nip46.MethodLogout {
+			return nil
+		}
+		if v := in.Add(1); v > most.Load() {
+			most.Store(v)
+		}
+		<-release
+		in.Add(-1)
+		return nil
+	}))
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); handle(t, context.Background(), srv, nip46.MethodLogout) }()
 	}
+	deadline := time.Now().Add(2 * time.Second)
+	for in.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if r := handle(t, ctx2(t), srv, nip46.MethodPing); r.Result != "pong" {
+		t.Errorf("a ping beside a held logout: %+v", r)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	if most.Load() != 1 {
+		t.Fatalf("logouts in the policy at once: %d", most.Load())
+	}
+	if n := len(srv.clientLocks); n != 0 {
+		t.Errorf("%d client locks left after the requests", n)
+	}
+}
+
+func ctx2(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	t.Cleanup(cancel)
+	return ctx
 }
 
 // otherAppPriv is a second client key.
 const otherAppPriv = "0000000000000000000000000000000000000000000000000000000000000009"
 
-// While one client's policy blocks (a prompt), another client's requests
-// still run, and the blocked client's next request waits, giving up with its
-// context.
-func TestPolicyBlockedClientHoldsOnlyItself(t *testing.T) {
+// While one client's policy blocks (a prompt), its own and another client's
+// requests are answered, and the held one completes once approved.
+func TestPolicyBlockedRequestHoldsOnlyItself(t *testing.T) {
 	block := make(chan struct{})
 	entered := make(chan struct{})
 	app, _ := nip46.NewLocalKey(peerPriv)
@@ -122,47 +159,44 @@ func TestPolicyBlockedClientHoldsOnlyItself(t *testing.T) {
 		}
 		return nil
 	}))
-	done := make(chan struct{})
+	done := make(chan *nip46.ResponseEvent, 1)
 	go func() {
-		defer close(done)
-		handle(t, context.Background(), srv, nip46.MethodSignEvent, `{"kind":1,"content":"x","tags":[],"created_at":1700000000}`)
+		done <- handle(t, context.Background(), srv, nip46.MethodSignEvent, `{"kind":1,"content":"x","tags":[],"created_at":1700000000}`)
 	}()
 	<-entered
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx := ctx2(t)
 	if r := handleFrom(t, ctx, srv, otherAppPriv, nip46.MethodPing); r.Result != "pong" {
 		t.Errorf("another client blocked by a prompt: %+v", r)
 	}
-	if r := handleFrom(t, ctx, srv, otherAppPriv, nip46.MethodGetPublicKey); r.Error != "" {
-		t.Errorf("another client's second request: %+v", r)
+	if r := handle(t, ctx, srv, nip46.MethodPing); r.Result != "pong" {
+		t.Errorf("the prompting client's ping blocked by its prompt: %+v", r)
 	}
-	cancel()
-	short, cancelShort := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	if r := handle(t, short, srv, nip46.MethodPing); r.Error == "" {
-		t.Errorf("the blocked client's next request ran beside it: %+v", r)
+	if r := handle(t, ctx, srv, nip46.MethodGetPublicKey); r.Error != "" {
+		t.Errorf("the prompting client's next request: %+v", r)
 	}
-	cancelShort()
+	select {
+	case r := <-done:
+		t.Fatalf("the held request answered before approval: %+v", r)
+	default:
+	}
 	close(block)
-	<-done
-	if r := handle(t, context.Background(), srv, nip46.MethodPing); r.Result != "pong" {
-		t.Errorf("the client after its prompt returned: %+v", r)
+	if r := <-done; r.Error != "" || r.Result == "" {
+		t.Errorf("the held request after approval: %+v", r)
 	}
 }
 
-// Two clients' quotas are separate: each spends its own once.
+// Two clients' quotas are separate: each spends its own once, checked and
+// spent under the policy's own lock.
 func TestPolicyQuotaPerClient(t *testing.T) {
 	var mu sync.Mutex
 	used := map[string]int{}
 	srv := policyServer(t, PolicyFunc(func(_ context.Context, c *Call) error {
 		mu.Lock()
-		n := used[c.Client]
-		mu.Unlock()
-		if n >= 1 {
+		defer mu.Unlock()
+		if used[c.Client] >= 1 {
 			return nip46.Deny("quota spent")
 		}
-		time.Sleep(20 * time.Millisecond)
-		mu.Lock()
 		used[c.Client]++
-		mu.Unlock()
 		return nil
 	}))
 	var a, b int32
@@ -173,9 +207,6 @@ func TestPolicyQuotaPerClient(t *testing.T) {
 	wg.Wait()
 	if a != 1 || b != 1 {
 		t.Fatalf("allowed per client: %d and %d, want 1 and 1", a, b)
-	}
-	if n := len(srv.clientLocks); n != 0 {
-		t.Errorf("%d client locks left after the requests", n)
 	}
 }
 

@@ -87,3 +87,56 @@ func TestSendAuthURLWithoutRelay(t *testing.T) {
 		t.Fatalf("SendAuthURL through Handle: %v", got)
 	}
 }
+
+// A sign_event held for approval behind an auth challenge does not hold the
+// app's other requests: a ping and another sign_event are answered
+// meanwhile, then the held one completes once approved.
+func TestHeldRequestDoesNotBlockTheClient(t *testing.T) {
+	approve := make(chan struct{})
+	h := startServer(t, ServerConfig{Policy: PolicyFunc(func(ctx context.Context, c *Call) error {
+		if c.Method != nip46.MethodSignEvent || c.Event.Content != "held" {
+			return nil
+		}
+		if err := c.SendAuthURL(ctx, "https://approve.example/"+c.ID); err != nil {
+			return err
+		}
+		select {
+		case <-approve:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})})
+	c := dial(t, h, ClientOptions{})
+
+	challenged := make(chan AuthChallenge, 1)
+	held := note("held")
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Sign(WithAuthHandler(ctx5(t), func(a AuthChallenge) { challenged <- a }), held)
+	}()
+	select {
+	case <-challenged:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no auth challenge for the held request")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := c.Ping(ctx); err != nil {
+		t.Fatalf("ping while a sign_event is held: %v", err)
+	}
+	other := note("not held")
+	if err := c.Sign(ctx, other); err != nil || other.Verify() != nil {
+		t.Fatalf("sign_event while another is held: %v", err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("the held request answered before approval: %v", err)
+	default:
+	}
+	close(approve)
+	if err := <-done; err != nil || held.Verify() != nil {
+		t.Fatalf("the held request after approval: %v", err)
+	}
+}
