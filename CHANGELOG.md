@@ -8,7 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
-- Adds `nip46/bunker/bunkertest.SendAuthURL`, which sends an auth challenge `Call.SendAuthURL` would refuse, such as a `javascript:` URL, so a test builds a misbehaving signer on `bunker.Server` to prove its client refuses it. `Call.SendAuthURL` and the `nip46` builders stay strict.
+- Adds `nip46/bunker/bunkertest.SendAuthURL`, which sends an auth challenge `Call.SendAuthURL` would refuse, such as a `javascript:` URL, so a test builds a misbehaving signer on `bunker.Server` to prove its client refuses it. `Call.SendAuthURL` and the `nip46` builders stay strict. (a22c73f)
 - Adds `relayclient.Subscription.Ready` (every relay registered the subscription, refused it or is down) and `SubscribeRequest.WaitReady`, and `Pool.SyncedConn` and `WaitSynced`, so an ephemeral event published afterwards is not lost to a relay that registers a REQ late. Adds `bunker.Server.WaitReady` and `Pairing.Ready`. (9b2d806)
 - Adds `bunker.ResumeOffline`, a client for a saved session that asks the signer nothing up front, so an app starts while the signer is down; its first call that uses the user's key confirms the session's user first. Adds `Client.Verify` and `ErrUserMismatch`, which `Resume` now also returns for a signer that signs as another user. (d71b71b)
 - Adds `bunker.ServerConfig.Silent` and `Delay`, which drop a relay request unanswered or hold its answer, to test a client against a signer that is down or slow. (b216f78)
@@ -713,7 +713,7 @@ privacy and performance fixes.
 
 ### Changed
 
-- Changes `bunker.Server` to run one app's requests concurrently, so a request its `Policy` holds for approval no longer blocks the app's other requests; only a client's connect and logout still reach the policy one at a time. A policy must now synchronise its own per-client state, such as a quota.
+- Changes `bunker.Server` to run one app's requests concurrently, so a request its `Policy` holds for approval no longer blocks the app's other requests; only a client's connect and logout still reach the policy one at a time. A policy must now synchronise its own per-client state, such as a quota. (39249eb)
 - Changes `bunker.ParseURI` (and so `Dial`) to refuse a relay that is not a ws:// or wss:// URL, or has no scheme, instead of skipping it or reading it as wss://, and a signer key not on the curve. Every refusal wraps the new `ErrInvalidURI`. (f64c2b0)
 - Changes `NewNWCClient` to refuse a pairing whose secret is not a valid key when no `WithNWCKey` is given, instead of failing every call later. (c772dd4)
 - Changes `bunker.Client` to run on a `relayclient.SharedPool`: a request is sent after the answer subscription on each connection, a call fails with `ErrNoRelay` naming each relay's answer when none takes the request, and answers are deduplicated across relays. (f2899a7)
@@ -1054,7 +1054,7 @@ privacy and performance fixes.
 
 ### Fixed
 
-- Fixes `bunker.Server` handling a request twice when it arrives over two relays: each client's request id is now decided and answered once, so a duplicate connect no longer sends a refusal after the pairing's ack.
+- Fixes `bunker.Server` handling a request twice when it arrives over two relays: each client's request id is now decided and answered once, so a duplicate connect no longer sends a refusal after the pairing's ack. (1fa4ead)
 - Fixes NIP-46 and NIP-47 answers lost to a relay that had not yet registered the answer subscription: `bunker.Client` sends nothing before its subscription is `Ready` and `NewPairing` waits for it, the bunker server answers a `nostrconnect://` URI only on a synced connection, and `PoolNWCClient` subscribes with `WaitReady`. (9b2d806)
 - Fixes `bunker.Client.Sign` refusing a correctly signed event whose nonce tag names a proof-of-work target not yet met: the client and server check NIP-46 events and signed results with `nip01.WithoutPowCheck`, as nonce tags carry no meaning there. (a6403dd)
 - Fixes `bunker.ParseURI` errors quoting the URI, pairing secret included, when it does not parse. (f64c2b0)
