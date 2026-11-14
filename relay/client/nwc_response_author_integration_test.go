@@ -55,6 +55,17 @@ func TestNWCClient_RealRelay_IgnoresAnAttackersFasterResponse(t *testing.T) {
 		t.Fatalf("Connect publisher: %v", err)
 	}
 	defer publisher.Close()
+	// finished closes before the connections do, so a reply still in
+	// flight when the client already has its answer is not reported.
+	finished := make(chan struct{})
+	defer close(finished)
+	report := func(format string, args ...any) {
+		select {
+		case <-finished:
+		default:
+			t.Errorf(format, args...)
+		}
+	}
 	watcher.SubscribeWithID("requests", nip01.NewSubscriptionFilterGroup(
 		nip01.NewFilter().WithKinds(nip47.KindNWCRequest).WithTag("p", walletPubkey),
 	))
@@ -65,11 +76,11 @@ func TestNWCClient_RealRelay_IgnoresAnAttackersFasterResponse(t *testing.T) {
 				continue
 			}
 			if _, err := publisher.Publish(ctx, forgedPayInvoiceResponse(t, testAttackerPrivKey, m.Event, "forged")); err != nil {
-				t.Errorf("publish forged reply: %v", err)
+				report("publish forged reply: %v", err)
 			}
 			time.Sleep(100 * time.Millisecond)
 			if _, err := publisher.Publish(ctx, signedPayInvoiceResponse(t, m.Event, "deadbeef")); err != nil {
-				t.Errorf("publish wallet reply: %v", err)
+				report("publish wallet reply: %v", err)
 			}
 		}
 	}()
