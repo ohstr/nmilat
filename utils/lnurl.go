@@ -36,7 +36,7 @@ func DecodeLNURL(lnurlStr string) (string, error) {
 		return "", fmt.Errorf("decoded content is not a valid URL: %w", err)
 	}
 	if u.Scheme == "http" {
-		if !strings.HasSuffix(u.Host, ".onion") {
+		if !IsOnionHost(u.Host) {
 			return "", fmt.Errorf("HTTP is only allowed for .onion domains")
 		}
 	} else if u.Scheme != "https" {

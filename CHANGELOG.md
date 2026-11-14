@@ -8,6 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds typed LNURL failures to `utils`: `ErrLNURLUnreachable` for a transport failure, a 5xx or a 429, and `*LNURLError` for a refusal or an unusable answer, now returned by `FetchLud16PayResponse`, `ParsePayResponse` and `RequestPayInvoice` (whose failures still match `ErrPayCallbackFailed`). Adds `FetchPayResponse` and `LNURLPayURL` (a Lightning address or a bech32 LNURL, `lightning:` prefix allowed), `CheckLNURLServiceURL`, and the payer's checks `PayResponse.CheckPayRequest`, `CheckAmount` (`ErrAmountOutOfRange`, which `nip57` now shares), `MetadataHash` and `CheckInvoice`.
 - Adds `nip57/bolt11`, a BOLT11 reader and writer that passes the spec's test vectors: `Decode` checks the payment secret, int64-safe millisatoshi amounts (refusing sub-millisatoshi ones), required features and the signature (against the `n` field, or recovering the payee), takes a `lightning:` prefix and, with `DecodeWith`, the network expected. `Encode` signs an invoice deterministically, and `Prefix`, `ParseAmount`, `FormatAmount` and `Invoice.CheckDescription` serve payers and LNURL services.
 - Adds `nip47.WithNow`, the clock a request's `created_at` is read from, and the same clock for the clients: `relayclient.WithNWCNow` and `PoolNWCClient.WithNow`, which also start notification subscriptions from it.
 - Adds `nip49.Parse`, which checks an ncryptsec's structure (version, layout, scrypt cost, key security byte) and returns its `Params` without the password or running scrypt. Adds `ErrUnsupportedVersion`, which an ncryptsec of another version now returns and which still matches `ErrFormat`.
@@ -1046,6 +1047,7 @@ privacy and performance fixes.
 
 ### Fixed
 
+- Fixes `utils.GetLud16URL` building an https URL for an `.onion` Lightning address, which LUD-16 reaches over http, and `DecodeLNURL` refusing an `.onion` URL with a port.
 - Fixes `nip47.ParsePairingURI` quoting the whole connection URI, secret included, in its error for a malformed URI. (50dc455)
 - Fixes `relay.NormalizeRelayURL` dropping the brackets of an IPv6 host, which gave a URL no client could dial. (407e4b8)
 - Fixes `nip49` writing ncryptsecs no other client opens: it now follows NIP-49 (the key security byte as associated data, the password normalized to NFKC) and passes the spec's test vector. Decoding refuses a `log_n` above `DefaultMaxLogN` (22, adjustable with `WithMaxLogN`) before running scrypt; the deprecated `Decrypt` still opens the old layout. (5585d1f)
