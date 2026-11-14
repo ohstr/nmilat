@@ -54,6 +54,17 @@ func PrepareRumor(ev *nip01.Event, authorPubKey string) error {
 	return nil
 }
 
+// MarshalRumor returns rumor's JSON as a seal carries it: the event
+// without "sig", tags never null. These are the bytes Seal encrypts, so
+// their length is a rumor's size on the wire.
+func MarshalRumor(rumor *nip01.Event) ([]byte, error) {
+	tags := rumor.Tags
+	if tags == nil {
+		tags = [][]string{}
+	}
+	return json.Marshal(rumorJSON{rumor.ID, rumor.PubKey, rumor.CreatedAt, rumor.Kind, tags, rumor.Content})
+}
+
 // rumorJSON is a rumor on the wire: an event without "sig".
 type rumorJSON struct {
 	ID        string     `json:"id"`
@@ -75,7 +86,7 @@ func Seal(ctx context.Context, sender Sealer, rumor *nip01.Event, recipientPubKe
 	if err := PrepareRumor(rumor, sender.PubKey()); err != nil {
 		return nil, err
 	}
-	raw, err := json.Marshal(rumorJSON{rumor.ID, rumor.PubKey, rumor.CreatedAt, rumor.Kind, rumor.Tags, rumor.Content})
+	raw, err := MarshalRumor(rumor)
 	if err != nil {
 		return nil, fmt.Errorf("nip59: marshal rumor: %w", err)
 	}
