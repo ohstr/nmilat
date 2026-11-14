@@ -8,6 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `nip57/bolt11`, a BOLT11 reader and writer that passes the spec's test vectors: `Decode` checks the payment secret, int64-safe millisatoshi amounts (refusing sub-millisatoshi ones), required features and the signature (against the `n` field, or recovering the payee), takes a `lightning:` prefix and, with `DecodeWith`, the network expected. `Encode` signs an invoice deterministically, and `Prefix`, `ParseAmount`, `FormatAmount` and `Invoice.CheckDescription` serve payers and LNURL services.
 - Adds `nip47.WithNow`, the clock a request's `created_at` is read from, and the same clock for the clients: `relayclient.WithNWCNow` and `PoolNWCClient.WithNow`, which also start notification subscriptions from it.
 - Adds `nip49.Parse`, which checks an ncryptsec's structure (version, layout, scrypt cost, key security byte) and returns its `Params` without the password or running scrypt. Adds `ErrUnsupportedVersion`, which an ncryptsec of another version now returns and which still matches `ErrFormat`.
 - Adds `nip59.MarshalRumor`, the rumor JSON a seal encrypts (no `sig`, tags never null), so a caller can measure a rumor before sealing it.
