@@ -33,6 +33,14 @@ const (
 // ErrPoolClosed is returned once a SharedPool is closed.
 var ErrPoolClosed = errors.New("client: pool closed")
 
+// ErrTooManyRelays fails the use of a new relay when the pool holds
+// MaxRelays relays besides the pinned ones and every one of them is in use.
+var ErrTooManyRelays = errors.New("client: pool at MaxRelays, every relay in use")
+
+// ErrRelayEvicted ends the connection of a relay the pool let go: idle for
+// IdleTimeout, or the least recently used one when MaxRelays was reached.
+var ErrRelayEvicted = errors.New("client: relay evicted from the pool")
+
 // SharedPoolConfig configures a SharedPool. The zero value works: no
 // authentication, system TLS roots, the defaults above.
 type SharedPoolConfig struct {
@@ -70,6 +78,21 @@ type SharedPoolConfig struct {
 	// It runs after Connection's own Dial.Control, if any, and needs the
 	// default dialer (no Dial.NetDialContext).
 	DialControl func(relay, network, address string, c syscall.RawConn) error
+
+	// IdleTimeout, when positive, closes and forgets a relay that has been
+	// idle that long: no open subscription, and no publication, fetch or
+	// authentication on it. Using it again connects anew. Pinned relays
+	// are kept. Zero keeps every relay for the life of the pool.
+	IdleTimeout time.Duration
+	// MaxRelays, when positive, bounds the relays the pool holds besides
+	// the pinned ones. A new relay over the bound evicts the least recently
+	// used relay that is idle; when none is idle, using the new relay fails
+	// with ErrTooManyRelays (a publication to it is Failed).
+	MaxRelays int
+	// Pinned relays are the operator's own: never evicted and not counted
+	// in MaxRelays. Pin adds more. Entries that are not relay URLs are
+	// ignored.
+	Pinned []string
 
 	// DialTimeout bounds one connection attempt (TCP, TLS and WebSocket
 	// handshake). Zero is DefaultPoolDialTimeout.
@@ -211,6 +234,10 @@ type RelayHealth struct {
 // (PublishOutcome); a relay's open subscriptions are sent before any
 // publication on a new connection, so an ephemeral answer to a request
 // (NIP-46, NIP-47) is not missed.
+//
+// A pool connects to every relay it is asked for. One that takes relays
+// from peers bounds them with IdleTimeout and MaxRelays, and keeps its own
+// with Pinned.
 type SharedPool struct {
 	cfg    SharedPoolConfig
 	ctx    context.Context
@@ -220,6 +247,7 @@ type SharedPool struct {
 
 	mu     sync.Mutex
 	relays map[string]*poolRelay
+	pinned map[string]bool
 	subs   map[*Subscription]struct{}
 	closed bool
 }
@@ -255,7 +283,35 @@ func NewSharedPool(cfg SharedPoolConfig) *SharedPool {
 		cfg.Logf = func(string, ...any) {}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &SharedPool{cfg: cfg, ctx: ctx, cancel: cancel, relays: map[string]*poolRelay{}, subs: map[*Subscription]struct{}{}}
+	p := &SharedPool{cfg: cfg, ctx: ctx, cancel: cancel, relays: map[string]*poolRelay{}, pinned: map[string]bool{}, subs: map[*Subscription]struct{}{}}
+	p.cfg.Pinned = nil
+	p.Pin(cfg.Pinned...)
+	if cfg.IdleTimeout > 0 {
+		p.wg.Go(p.janitor)
+	}
+	return p
+}
+
+// Pin keeps relays in the pool for good: never evicted, not counted in
+// MaxRelays. It does not connect to them. Entries that are not relay URLs
+// are ignored.
+func (p *SharedPool) Pin(relays ...string) {
+	good, _ := normalizeRelays(relays)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, u := range good {
+		p.pinned[u] = true
+	}
+}
+
+// Unpin makes relays evictable again, as any other.
+func (p *SharedPool) Unpin(relays ...string) {
+	good, _ := normalizeRelays(relays)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, u := range good {
+		delete(p.pinned, u)
+	}
 }
 
 // Close ends every subscription and connection and waits for them.
@@ -274,21 +330,107 @@ func (p *SharedPool) Close() {
 	p.wg.Wait()
 }
 
-// relay returns the relay of a normalized URL, starting its connection.
-func (p *SharedPool) relay(u string) (*poolRelay, error) {
+// acquire returns the relay of a normalized URL, starting its connection
+// if the pool has none, and marks it in use until release.
+func (p *SharedPool) acquire(u string) (*poolRelay, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
 		return nil, ErrPoolClosed
 	}
-	if r, ok := p.relays[u]; ok {
-		return r, nil
+	r, ok := p.relays[u]
+	if !ok {
+		if p.cfg.MaxRelays > 0 && !p.pinned[u] && p.transientLocked() >= p.cfg.MaxRelays {
+			lru := p.lruIdleLocked()
+			if lru == nil {
+				return nil, ErrTooManyRelays
+			}
+			p.evictLocked(lru, "least recently used at MaxRelays")
+		}
+		ctx, cancel := context.WithCancelCause(p.ctx)
+		r = &poolRelay{
+			p: p, url: u, ctx: ctx, cancel: cancel,
+			upCh: make(chan struct{}), waiters: map[string][]chan okAnswer{}, subs: map[string]*Subscription{},
+		}
+		r.health.URL = u
+		p.relays[u] = r
+		p.wg.Go(func() { r.run(ctx) })
 	}
-	r := &poolRelay{p: p, url: u, upCh: make(chan struct{}), waiters: map[string][]chan okAnswer{}, subs: map[string]*Subscription{}}
-	r.health.URL = u
-	p.relays[u] = r
-	p.wg.Go(func() { r.run(p.ctx) })
+	r.refs++
+	r.lastUse = p.cfg.Now()
 	return r, nil
+}
+
+// release ends a use acquire began.
+func (p *SharedPool) release(r *poolRelay) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	r.refs--
+	r.lastUse = p.cfg.Now()
+}
+
+// transientLocked counts the relays that are not pinned.
+func (p *SharedPool) transientLocked() int {
+	n := 0
+	for u := range p.relays {
+		if !p.pinned[u] {
+			n++
+		}
+	}
+	return n
+}
+
+// lruIdleLocked is the idle relay, not pinned, used least recently; nil
+// when there is none.
+func (p *SharedPool) lruIdleLocked() *poolRelay {
+	var lru *poolRelay
+	for u, r := range p.relays {
+		if r.refs > 0 || p.pinned[u] {
+			continue
+		}
+		if lru == nil || r.lastUse.Before(lru.lastUse) {
+			lru = r
+		}
+	}
+	return lru
+}
+
+// evictLocked forgets r and ends its connection.
+func (p *SharedPool) evictLocked(r *poolRelay, why string) {
+	delete(p.relays, r.url)
+	r.cancel(ErrRelayEvicted)
+	p.cfg.Logf("relay %s: evicted (%s)", r.url, why)
+}
+
+// evictIdle evicts the relays idle for IdleTimeout and returns how many.
+func (p *SharedPool) evictIdle() int {
+	if p.cfg.IdleTimeout <= 0 {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now, n := p.cfg.Now(), 0
+	for u, r := range p.relays {
+		if r.refs == 0 && !p.pinned[u] && now.Sub(r.lastUse) >= p.cfg.IdleTimeout {
+			p.evictLocked(r, "idle")
+			n++
+		}
+	}
+	return n
+}
+
+// janitor evicts idle relays until the pool closes.
+func (p *SharedPool) janitor() {
+	t := time.NewTicker(max(p.cfg.IdleTimeout/4, 10*time.Millisecond))
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			p.evictIdle()
+		case <-p.ctx.Done():
+			return
+		}
+	}
 }
 
 // normalizeRelays normalizes relay URLs, keeping the first of repeats, and
@@ -327,7 +469,7 @@ func (p *SharedPool) Publish(ctx context.Context, relays []string, ev *nip01.Eve
 			out, conns = append(out, PublishResult{Relay: u, Outcome: Refused, Reason: "not a relay URL"}), append(conns, nil)
 			continue
 		}
-		r, err := p.relay(u)
+		r, err := p.acquire(u)
 		if err != nil {
 			out, conns = append(out, PublishResult{Relay: u, Outcome: Failed, Reason: err.Error()}), append(conns, nil)
 			continue
@@ -337,7 +479,10 @@ func (p *SharedPool) Publish(ctx context.Context, relays []string, ev *nip01.Eve
 	var wg sync.WaitGroup
 	for i, r := range conns {
 		if r != nil {
-			wg.Go(func() { out[i] = r.publish(ctx, ev) })
+			wg.Go(func() {
+				defer p.release(r)
+				out[i] = r.publish(ctx, ev)
+			})
 		}
 	}
 	wg.Wait()
@@ -354,10 +499,11 @@ func (p *SharedPool) Authenticate(ctx context.Context, relay string) error {
 	if err != nil {
 		return err
 	}
-	r, err := p.relay(u)
+	r, err := p.acquire(u)
 	if err != nil {
 		return err
 	}
+	defer p.release(r)
 	ctx, cancel := context.WithTimeout(ctx, p.cfg.PublishTimeout)
 	defer cancel()
 	return r.authenticate(ctx)
@@ -392,6 +538,16 @@ type okAnswer struct {
 type poolRelay struct {
 	p   *SharedPool
 	url string
+	// ctx ends with the pool, or when the relay is evicted (its cause
+	// ErrRelayEvicted).
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+
+	// Guarded by p.mu: the uses in progress (acquire to release, a
+	// subscription from open to Close) and when the last one began or
+	// ended.
+	refs    int
+	lastUse time.Time
 
 	authMu sync.Mutex // one authentication at a time
 
@@ -438,7 +594,8 @@ func (r *poolRelay) delay(failures int) time.Duration {
 	return d/2 + time.Duration(cfg.Jitter()*float64(d/2))
 }
 
-// run keeps the relay connected until ctx ends.
+// run keeps the relay connected until ctx ends: the pool closes or the
+// relay is evicted.
 func (r *poolRelay) run(ctx context.Context) {
 	u, err := url.Parse(r.url)
 	if err != nil { // a normalized URL always parses
@@ -585,7 +742,7 @@ func (r *poolRelay) read(ctx context.Context, conn *Connection) error {
 				}
 			}
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
 		}
 	}
 }
@@ -601,7 +758,7 @@ func (r *poolRelay) handle(ctx context.Context, msg wire.SubscriptionResponse) {
 		r.mu.Unlock()
 		if r.p.cfg.AuthOnChallenge && r.p.cfg.Auth != nil {
 			r.p.wg.Go(func() {
-				actx, cancel := context.WithTimeout(r.p.ctx, r.p.cfg.PublishTimeout)
+				actx, cancel := context.WithTimeout(r.ctx, r.p.cfg.PublishTimeout)
 				defer cancel()
 				if err := r.authenticate(actx); err != nil {
 					r.p.cfg.Logf("relay %s: authentication failed: %v", r.url, err)
@@ -657,7 +814,7 @@ func (r *poolRelay) closed(m *wire.ClosedSubscriptionResponse) {
 	gated := strings.HasPrefix(m.Message, authRequiredClosePrefix)
 	if gated && r.p.cfg.Auth != nil && s.authRetry(r.url) {
 		r.p.wg.Go(func() {
-			ctx, cancel := context.WithTimeout(r.p.ctx, r.p.cfg.PublishTimeout)
+			ctx, cancel := context.WithTimeout(r.ctx, r.p.cfg.PublishTimeout)
 			defer cancel()
 			if err := r.authenticate(ctx); err != nil {
 				r.p.cfg.Logf("relay %s: authentication for a subscription failed: %v", r.url, err)
@@ -706,8 +863,8 @@ func (r *poolRelay) waitUp(ctx context.Context) (*Connection, uint64, error) {
 				last = "not connected yet"
 			}
 			return nil, 0, fmt.Errorf("not connected: %s", last)
-		case <-r.p.ctx.Done():
-			return nil, 0, ErrPoolClosed
+		case <-r.ctx.Done():
+			return nil, 0, r.endErr()
 		}
 	}
 }
@@ -721,9 +878,17 @@ func (r *poolRelay) write(ctx context.Context, conn *Connection, pkt any) error 
 		return ErrConnectionClosed
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-r.p.ctx.Done():
+	case <-r.ctx.Done():
+		return r.endErr()
+	}
+}
+
+// endErr is why r.ctx ended: the pool closed, or the relay was evicted.
+func (r *poolRelay) endErr() error {
+	if r.p.ctx.Err() != nil {
 		return ErrPoolClosed
 	}
+	return ErrRelayEvicted
 }
 
 // send writes pkt on conn and waits for the OK of id; the waiter is
@@ -894,7 +1059,7 @@ func (r *poolRelay) req(s *Subscription) {
 	if conn == nil || !live {
 		return
 	}
-	if err := r.write(r.p.ctx, conn, wire.NewRequestPacket(s.id, s.resumeFilters())); err != nil {
+	if err := r.write(r.ctx, conn, wire.NewRequestPacket(s.id, s.resumeFilters())); err != nil {
 		r.p.cfg.Logf("relay %s: subscription not sent (%v); it is sent again on reconnection", r.url, err)
 	}
 }
@@ -908,7 +1073,7 @@ func (r *poolRelay) removeSub(s *Subscription) {
 	if conn == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.p.ctx, r.p.cfg.PublishTimeout)
+	ctx, cancel := context.WithTimeout(r.ctx, r.p.cfg.PublishTimeout)
 	defer cancel()
 	_ = r.write(ctx, conn, wire.NewClosePacket(s.id))
 }
@@ -990,20 +1155,27 @@ func (p *SharedPool) open(req SubscribeRequest) (*Subscription, error) {
 		seen: map[string]uint64{}, authTried: map[string]bool{},
 		pending: map[string]bool{}, ends: map[string]FetchResult{}, allDone: make(chan struct{}),
 	}
+	fail := func(err error) (*Subscription, error) {
+		for _, r := range s.relays {
+			p.release(r)
+		}
+		return nil, err
+	}
 	for _, u := range urls {
-		r, err := p.relay(u)
+		r, err := p.acquire(u)
 		if err != nil {
-			return nil, err
+			return fail(err)
 		}
 		s.relays = append(s.relays, r)
 		s.pending[u] = true
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closed {
-		return nil, ErrPoolClosed
+		p.mu.Unlock()
+		return fail(ErrPoolClosed)
 	}
 	p.subs[s] = struct{}{}
+	p.mu.Unlock()
 	return s, nil
 }
 
@@ -1158,6 +1330,7 @@ func (s *Subscription) Close() {
 		close(s.done)
 		for _, r := range s.relays {
 			r.removeSub(s)
+			s.p.release(r)
 		}
 		s.sendMu.Lock()
 		close(s.out)

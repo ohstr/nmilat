@@ -8,6 +8,8 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `SharedPoolConfig.IdleTimeout`, which closes and forgets a relay with no subscription, publication, fetch or authentication for that long, and `MaxRelays`, which bounds the relays besides the pinned ones by evicting the least recently used idle one (failing with `ErrTooManyRelays` when all are in use). `Pinned`, `Pin` and `Unpin` keep the operator's own relays out of both, so relays named by peers no longer pile up for the life of the pool.
+
 - Adds `relayclient.DialOptions.Control`, which approves each address a relay dial resolves to (`net.Dialer.Control`), so a public name that resolves to an internal address can be refused; `SharedPoolConfig.DialControl` does the same per relay, and `PoolConfig.Dial`, `WithNWCDialControl`, `bunker.ServerConfig.Dial` and `bunker.ClientOptions.Dial` carry it to the other connections. Setting `Control` with `NetDialContext` fails the dial with `ErrDialControlWithDialer`.
 
 - Adds `relayclient.SharedPool.FetchWithReport`, which returns each relay's `FetchOutcome` (`eose`, `closed`, `auth-required`, `auth-failed`, `timeout`, `unreachable`, with the reason) next to the events. `FetchReport.Require(k)` fails with `ErrFetchIncomplete` unless k relays sent EOSE, so a caller tells "nothing announced" from "no relay answered"; `Fetch` is unchanged. (8cb03d5)
