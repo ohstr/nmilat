@@ -534,8 +534,12 @@ func (r *poolRelay) down(err error, failures int) {
 			ch <- okAnswer{reason: "connection lost: " + msg, lost: true}
 		}
 	}
+	end := FetchResult{Relay: r.url, Outcome: FetchUnreachable, Reason: "connection lost: " + msg}
+	if failures > 0 {
+		end.Reason = "not connected: " + msg
+	}
 	for _, s := range subs {
-		s.relayDone(r.url)
+		s.relayEnd(end)
 	}
 	r.p.cfg.Logf("relay %s: disconnected: %s (failures %d)", r.url, msg, failures)
 	if f := r.p.cfg.OnDisconnect; f != nil {
@@ -592,7 +596,7 @@ func (r *poolRelay) handle(ctx context.Context, msg wire.SubscriptionResponse) {
 		r.event(ctx, m)
 	case *wire.EOSESubscriptionResponse:
 		if s := r.sub(m.SubscriptionID); s != nil {
-			s.relayDone(r.url)
+			s.relayEnd(FetchResult{Relay: r.url, Outcome: FetchEOSE})
 		}
 	case *wire.ClosedSubscriptionResponse:
 		r.closed(m)
@@ -634,13 +638,14 @@ func (r *poolRelay) closed(m *wire.ClosedSubscriptionResponse) {
 	if s == nil {
 		return
 	}
-	if strings.HasPrefix(m.Message, authRequiredClosePrefix) && r.p.cfg.Auth != nil && s.authRetry(r.url) {
+	gated := strings.HasPrefix(m.Message, authRequiredClosePrefix)
+	if gated && r.p.cfg.Auth != nil && s.authRetry(r.url) {
 		r.p.wg.Go(func() {
 			ctx, cancel := context.WithTimeout(r.p.ctx, r.p.cfg.PublishTimeout)
 			defer cancel()
 			if err := r.authenticate(ctx); err != nil {
 				r.p.cfg.Logf("relay %s: authentication for a subscription failed: %v", r.url, err)
-				s.relayDone(r.url)
+				s.relayEnd(FetchResult{Relay: r.url, Outcome: FetchAuthFailed, Reason: err.Error()})
 				return
 			}
 			r.req(s)
@@ -648,7 +653,14 @@ func (r *poolRelay) closed(m *wire.ClosedSubscriptionResponse) {
 		return
 	}
 	r.p.cfg.Logf("relay %s: subscription closed: %s", r.url, m.Message)
-	s.relayDone(r.url)
+	end := FetchResult{Relay: r.url, Outcome: FetchClosed, Reason: m.Message}
+	switch {
+	case gated && r.p.cfg.Auth == nil:
+		end.Outcome = FetchAuthRequired
+	case gated: // authenticated on this connection, and still refused
+		end.Outcome = FetchAuthFailed
+	}
+	s.relayEnd(end)
 }
 
 // answer hands an OK to whoever waits for it.
@@ -850,9 +862,10 @@ func (r *poolRelay) addSub(s *Subscription) {
 	// A relay waiting out its backoff will not answer soon: it does not
 	// hold Ready back.
 	down := r.conn == nil && r.health.Failures > 0
+	last := r.health.LastError
 	r.mu.Unlock()
 	if down {
-		s.relayDone(r.url)
+		s.relayEnd(FetchResult{Relay: r.url, Outcome: FetchUnreachable, Reason: "not connected: " + last})
 	}
 	r.req(s)
 }
@@ -901,9 +914,11 @@ type Subscription struct {
 	mu        sync.Mutex
 	newest    uint64
 	seen      map[string]uint64
-	authTried map[string]bool // relays already asked to authenticate, this connection
-	pending   map[string]bool // relays not done with their stored events yet
-	allDone   chan struct{}   // closed when pending empties: Ready
+	authTried map[string]bool        // relays already asked to authenticate, this connection
+	pending   map[string]bool        // relays not done with their stored events yet
+	ends      map[string]FetchResult // how each relay that is no longer pending got there
+	asked     map[string]bool        // relays a fetch sent the query to, connected
+	allDone   chan struct{}          // closed when pending empties: Ready
 }
 
 // seenPrune is the number of remembered ids above which the old ones go.
@@ -957,7 +972,7 @@ func (p *SharedPool) open(req SubscribeRequest) (*Subscription, error) {
 		p: p, id: "nmilat:" + strconv.FormatUint(p.subSeq.Add(1), 10), req: req,
 		out: make(chan RelayEvent, p.cfg.SubscriptionBuffer), done: make(chan struct{}),
 		seen: map[string]uint64{}, authTried: map[string]bool{},
-		pending: map[string]bool{}, allDone: make(chan struct{}),
+		pending: map[string]bool{}, ends: map[string]FetchResult{}, allDone: make(chan struct{}),
 	}
 	for _, u := range urls {
 		r, err := p.relay(u)
@@ -1107,13 +1122,14 @@ func (s *Subscription) resetAuthRetry(relay string) {
 	delete(s.authTried, relay)
 }
 
-// relayDone records that relay finished its stored events, refused the
-// subscription or disconnected.
-func (s *Subscription) relayDone(relay string) {
+// relayEnd records that a relay finished its stored events, refused the
+// subscription or disconnected, and how: the first end counts.
+func (s *Subscription) relayEnd(end FetchResult) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.pending[relay] {
-		delete(s.pending, relay)
+	if s.pending[end.Relay] {
+		delete(s.pending, end.Relay)
+		s.ends[end.Relay] = end
 		if len(s.pending) == 0 {
 			close(s.allDone)
 		}
@@ -1140,7 +1156,135 @@ func (s *Subscription) Close() {
 // is asked once and is done at its end of stored events (EOSE), its
 // refusal, its failure, PublishTimeout without a connection, or when ctx
 // ends. Events come checked and deduplicated by id.
+//
+// Fetch does not say which relays answered: no events may mean that none
+// was announced or that no relay answered. FetchWithReport does.
 func (p *SharedPool) Fetch(ctx context.Context, relays []string, filters ...nip01.SubscriptionFilter) ([]RelayEvent, error) {
+	rep, err := p.FetchWithReport(ctx, relays, filters...)
+	if err != nil {
+		return nil, err
+	}
+	return rep.Events, nil
+}
+
+// FetchOutcome is how a relay ended its part of a fetch.
+type FetchOutcome uint8
+
+const (
+	// FetchEOSE: the relay sent all its stored events (EOSE). It is the
+	// only complete outcome.
+	FetchEOSE FetchOutcome = iota + 1
+	// FetchClosed: the relay refused the query (CLOSED); Reason is its
+	// message.
+	FetchClosed
+	// FetchAuthRequired: the relay asked for NIP-42 authentication
+	// ("auth-required:") and the pool has no Auth signer.
+	FetchAuthRequired
+	// FetchAuthFailed: the relay asked for authentication and the pool's
+	// AUTH failed or was refused, or the relay still refused the query
+	// once authenticated.
+	FetchAuthFailed
+	// FetchTimeout: ctx ended before the relay sent EOSE (or, when Reason
+	// says so, before it connected).
+	FetchTimeout
+	// FetchUnreachable: no connection carried the query to its end: none
+	// within PublishTimeout, the connection was lost, or the pool closed.
+	FetchUnreachable
+)
+
+// String names the outcome.
+func (o FetchOutcome) String() string {
+	switch o {
+	case FetchEOSE:
+		return "eose"
+	case FetchClosed:
+		return "closed"
+	case FetchAuthRequired:
+		return "auth-required"
+	case FetchAuthFailed:
+		return "auth-failed"
+	case FetchTimeout:
+		return "timeout"
+	case FetchUnreachable:
+		return "unreachable"
+	}
+	return "unknown"
+}
+
+// Complete reports whether the relay sent all its stored events.
+func (o FetchOutcome) Complete() bool { return o == FetchEOSE }
+
+// FetchResult is one relay's part of a fetch.
+type FetchResult struct {
+	Relay   string // normalized URL
+	Outcome FetchOutcome
+	// Reason is the relay's CLOSED message or the failure; empty for EOSE.
+	Reason string
+}
+
+// FetchReport is what FetchWithReport found: the events, and one result per
+// distinct relay in the order of first appearance.
+type FetchReport struct {
+	Events []RelayEvent
+	Relays []FetchResult
+}
+
+// Completed is the number of relays that sent EOSE.
+func (r *FetchReport) Completed() int {
+	n := 0
+	for _, res := range r.Relays {
+		if res.Outcome.Complete() {
+			n++
+		}
+	}
+	return n
+}
+
+// Require returns nil when at least k relays completed the fetch, and a
+// *FetchIncompleteError otherwise. Require(1) tells "nothing was announced"
+// (no events, a relay that answered in full) from "no relay answered".
+func (r *FetchReport) Require(k int) error {
+	if n := r.Completed(); n < k {
+		return &FetchIncompleteError{Need: k, Completed: n, Relays: slices.Clone(r.Relays)}
+	}
+	return nil
+}
+
+// ErrFetchIncomplete is matched by every *FetchIncompleteError.
+var ErrFetchIncomplete = errors.New("client: too few relays completed the fetch")
+
+// FetchIncompleteError is FetchReport.Require's error: fewer than Need
+// relays sent EOSE. Relays says what each did.
+type FetchIncompleteError struct {
+	Need, Completed int
+	Relays          []FetchResult
+}
+
+func (e *FetchIncompleteError) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "client: %d of %d relays completed the fetch, need %d", e.Completed, len(e.Relays), e.Need)
+	for i, res := range e.Relays {
+		if i == 0 {
+			b.WriteString(": ")
+		} else {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "%s %s", res.Relay, res.Outcome)
+		if res.Reason != "" {
+			fmt.Fprintf(&b, " (%s)", res.Reason)
+		}
+	}
+	return b.String()
+}
+
+// Unwrap returns ErrFetchIncomplete.
+func (e *FetchIncompleteError) Unwrap() error { return ErrFetchIncomplete }
+
+// FetchWithReport is Fetch with each relay's outcome. Its error is only for
+// a request that cannot be sent (no filter, a URL that is not a relay's,
+// a closed pool); a relay that fails is in the report, and the caller
+// decides how many must complete (FetchReport.Require).
+func (p *SharedPool) FetchWithReport(ctx context.Context, relays []string, filters ...nip01.SubscriptionFilter) (*FetchReport, error) {
 	s, err := p.open(SubscribeRequest{Relays: relays, Filters: filters})
 	if err != nil {
 		return nil, err
@@ -1151,17 +1295,20 @@ func (p *SharedPool) Fetch(ctx context.Context, relays []string, filters ...nip0
 			wctx, cancel := context.WithTimeout(ctx, p.cfg.PublishTimeout)
 			defer cancel()
 			if _, _, err := r.waitUp(wctx); err != nil {
-				s.relayDone(r.url)
+				if ctx.Err() == nil { // else ctx's end, a timeout
+					s.relayEnd(FetchResult{Relay: r.url, Outcome: FetchUnreachable, Reason: err.Error()})
+				}
 				return
 			}
+			s.markAsked(r.url)
 			r.addSub(s)
 		}()
 	}
-	var got []RelayEvent
+	rep := &FetchReport{}
 	for {
 		select {
 		case ev := <-s.out:
-			got = append(got, ev)
+			rep.Events = append(rep.Events, ev)
 			continue
 		case <-s.allDone:
 		case <-ctx.Done():
@@ -1169,9 +1316,46 @@ func (p *SharedPool) Fetch(ctx context.Context, relays []string, filters ...nip0
 		}
 		break
 	}
+	rep.Relays = s.results(ctx, p.ctx)
 	s.Close()
 	for ev := range s.out {
-		got = append(got, ev)
+		rep.Events = append(rep.Events, ev)
 	}
-	return got, nil
+	return rep, nil
+}
+
+// markAsked records that relay was connected when a fetch sent it the
+// query.
+func (s *Subscription) markAsked(relay string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.asked == nil {
+		s.asked = map[string]bool{}
+	}
+	s.asked[relay] = true
+}
+
+// results is each relay's end, in order; a relay still pending timed out
+// (ctx ended) or is cut off by the pool closing.
+func (s *Subscription) results(ctx, pool context.Context) []FetchResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]FetchResult, 0, len(s.relays))
+	for _, r := range s.relays {
+		if end, ok := s.ends[r.url]; ok {
+			out = append(out, end)
+			continue
+		}
+		res := FetchResult{Relay: r.url, Outcome: FetchTimeout}
+		switch {
+		case pool.Err() != nil && ctx.Err() == nil:
+			res.Outcome, res.Reason = FetchUnreachable, ErrPoolClosed.Error()
+		case s.asked[r.url]:
+			res.Reason = "no EOSE before the context ended"
+		default:
+			res.Reason = "not connected before the context ended"
+		}
+		out = append(out, res)
+	}
+	return out
 }

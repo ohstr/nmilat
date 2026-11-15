@@ -36,6 +36,13 @@ type scriptRelay struct {
 	// no event, so one sent before a REQ registered is gone.
 	reqDelay  time.Duration
 	ephemeral bool
+	// noEOSE sends a REQ's stored events but never its EOSE; closeReq,
+	// when set, answers every REQ (once authenticated, with requireAuth)
+	// with CLOSED and this message; refuseAuth answers every AUTH with OK
+	// false and this message.
+	noEOSE     bool
+	closeReq   string
+	refuseAuth string
 
 	mu     sync.Mutex
 	events []*nip01.Event
@@ -98,6 +105,10 @@ func newScriptRelay(t *testing.T, r *scriptRelay, tlsOn bool) *scriptRelay {
 			}
 			switch p := payload.Packet.(type) {
 			case *wire.AuthPacket:
+				if r.refuseAuth != "" {
+					c.send(&wire.OkSubscriptionResponse{EventID: p.Event.ID, Message: r.refuseAuth})
+					continue
+				}
 				pk, err := nip42.VerifyAuthEvent(p.Event, scriptChallenge, r.url.String(), time.Now())
 				if err != nil {
 					c.send(&wire.OkSubscriptionResponse{EventID: p.Event.ID, Message: "invalid: " + err.Error()})
@@ -133,6 +144,10 @@ func newScriptRelay(t *testing.T, r *scriptRelay, tlsOn bool) *scriptRelay {
 					c.send(&wire.ClosedSubscriptionResponse{SubscriptionID: p.SubscriptionID, Message: "auth-required: sign in"})
 					continue
 				}
+				if r.closeReq != "" {
+					c.send(&wire.ClosedSubscriptionResponse{SubscriptionID: p.SubscriptionID, Message: r.closeReq})
+					continue
+				}
 				register := func() {
 					for _, ev := range r.query(p.Filters) {
 						c.send(&wire.EventSubscriptionResponse{SubscriptionID: p.SubscriptionID, Event: ev})
@@ -140,7 +155,9 @@ func newScriptRelay(t *testing.T, r *scriptRelay, tlsOn bool) *scriptRelay {
 					c.mu.Lock()
 					c.subs[p.SubscriptionID] = p.Filters
 					c.mu.Unlock()
-					c.send(&wire.EOSESubscriptionResponse{SubscriptionID: p.SubscriptionID})
+					if !r.noEOSE {
+						c.send(&wire.EOSESubscriptionResponse{SubscriptionID: p.SubscriptionID})
+					}
 				}
 				if r.reqDelay > 0 {
 					time.AfterFunc(r.reqDelay, register)
