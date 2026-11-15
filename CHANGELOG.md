@@ -8,7 +8,7 @@ privacy and performance fixes.
 
 ### Added
 
-- Adds `relayclient.SharedPool.FetchWithReport`, which returns each relay's `FetchOutcome` (`eose`, `closed`, `auth-required`, `auth-failed`, `timeout`, `unreachable`, with the reason) next to the events. `FetchReport.Require(k)` fails with `ErrFetchIncomplete` unless k relays sent EOSE, so a caller tells "nothing announced" from "no relay answered"; `Fetch` is unchanged.
+- Adds `relayclient.SharedPool.FetchWithReport`, which returns each relay's `FetchOutcome` (`eose`, `closed`, `auth-required`, `auth-failed`, `timeout`, `unreachable`, with the reason) next to the events. `FetchReport.Require(k)` fails with `ErrFetchIncomplete` unless k relays sent EOSE, so a caller tells "nothing announced" from "no relay answered"; `Fetch` is unchanged. (8cb03d5)
 - Adds `nip46/bunker/bunkertest.SendAuthURL`, which sends an auth challenge `Call.SendAuthURL` would refuse, such as a `javascript:` URL, so a test builds a misbehaving signer on `bunker.Server` to prove its client refuses it. `Call.SendAuthURL` and the `nip46` builders stay strict. (a22c73f)
 - Adds `relayclient.Subscription.Ready` (every relay registered the subscription, refused it or is down) and `SubscribeRequest.WaitReady`, and `Pool.SyncedConn` and `WaitSynced`, so an ephemeral event published afterwards is not lost to a relay that registers a REQ late. Adds `bunker.Server.WaitReady` and `Pairing.Ready`. (9b2d806)
 - Adds `bunker.ResumeOffline`, a client for a saved session that asks the signer nothing up front, so an app starts while the signer is down; its first call that uses the user's key confirms the session's user first. Adds `Client.Verify` and `ErrUserMismatch`, which `Resume` now also returns for a signer that signs as another user. (d71b71b)
