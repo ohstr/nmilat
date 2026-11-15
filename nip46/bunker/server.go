@@ -53,6 +53,12 @@ type ServerConfig struct {
 	// connection until it reconnects.
 	MaxMessageBytes int64
 
+	// Dial, if set, is how the server dials its relays: handshake headers,
+	// a custom dialer, or a Control that approves each resolved address
+	// (relayclient.DialOptions), so a relay name that resolves to an
+	// internal address can be refused.
+	Dial *relayclient.DialOptions
+
 	// Now overrides the clock, for tests.
 	Now func() time.Time
 
@@ -170,7 +176,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		Kinds: []int{nip46.KindRequest},
 		Tags:  map[string][]string{"p": {transportPub}},
 	})
-	s.pool, _ = relayclient.NewPool(relayclient.PoolConfig{Filter: filter, OnEvent: s.handleEvent, Signer: relayclient.KeySigner(transport), Logf: cfg.Logf, MaxMessageBytes: cfg.MaxMessageBytes})
+	s.pool, _ = relayclient.NewPool(relayclient.PoolConfig{Filter: filter, OnEvent: s.handleEvent, Signer: relayclient.KeySigner(transport), Logf: cfg.Logf, MaxMessageBytes: cfg.MaxMessageBytes, Dial: cfg.Dial})
 	return s, nil
 }
 

@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -156,7 +157,40 @@ type DialOptions struct {
 	// NetDialContext, if set, opens the TCP connection in place of the
 	// default dialer: a proxy, Tor, or a test's in-memory listener.
 	NetDialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+
+	// Control, if set, approves each address the default dialer is about
+	// to connect to, after name resolution: address is "ip:port", so a
+	// public name that resolves to an internal address can be refused. An
+	// error stops that attempt (net.Dialer.Control). It needs the default
+	// dialer: setting it with NetDialContext fails the connection
+	// (ErrDialControlWithDialer), since a custom dialer checks what it
+	// connects to itself.
+	Control func(network, address string, c syscall.RawConn) error
 }
+
+// withControl returns a copy of o (nil is none) whose Control also runs
+// control, after o's own.
+func withControl(o *DialOptions, control func(network, address string, c syscall.RawConn) error) *DialOptions {
+	var cp DialOptions
+	if o != nil {
+		cp = *o
+	}
+	if prev := cp.Control; prev != nil {
+		cp.Control = func(network, address string, c syscall.RawConn) error {
+			if err := prev(network, address, c); err != nil {
+				return err
+			}
+			return control(network, address, c)
+		}
+	} else {
+		cp.Control = control
+	}
+	return &cp
+}
+
+// ErrDialControlWithDialer fails a connection whose DialOptions set both
+// Control and NetDialContext.
+var ErrDialControlWithDialer = errors.New("client: DialOptions.Control needs the default dialer, not NetDialContext")
 
 // AuthState reports the outcome of this connection's NIP-42 handshake, as
 // last observed by Connection.AuthState(). It only ever advances forward
@@ -274,7 +308,15 @@ func NewConnection(ctx context.Context, relayURL *url.URL, cfg *ConnectionConfig
 	}
 	var header http.Header
 	if cfg.Dial != nil {
-		d.NetDialContext = cfg.Dial.NetDialContext
+		switch {
+		case cfg.Dial.Control != nil && cfg.Dial.NetDialContext != nil:
+			return nil, NewConnectionError(relayURL, "failed to connect", ErrDialControlWithDialer)
+		case cfg.Dial.Control != nil:
+			nd := &net.Dialer{Control: cfg.Dial.Control}
+			d.NetDialContext = nd.DialContext
+		default:
+			d.NetDialContext = cfg.Dial.NetDialContext
+		}
 		header = cfg.Dial.Header
 	}
 

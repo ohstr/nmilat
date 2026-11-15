@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -42,6 +43,7 @@ type NWCClient struct {
 	key          keys.Sealer
 	encryption   string
 	connCfg      *ConnectionConfig
+	dialControl  func(network, address string, c syscall.RawConn) error
 
 	// rest are the usable hints after the one conn is on, in order; a call the
 	// relays it went to leave unanswered moves on to them (waitAnswer).
@@ -81,6 +83,14 @@ func WithNWCKey(key keys.Sealer) NWCOption { return func(c *NWCClient) { c.key =
 // roots, handshake headers and dialer. Its Signer is not used.
 func WithNWCConnectionConfig(cfg *ConnectionConfig) NWCOption {
 	return func(c *NWCClient) { c.connCfg = cfg }
+}
+
+// WithNWCDialControl approves each address a relay hint resolves to before
+// it is dialed (DialOptions.Control), so a hint naming an internal address,
+// or a public name resolving to one, can be refused. It applies on top of
+// WithNWCConnectionConfig, whose dialer must then be the default one.
+func WithNWCDialControl(control func(network, address string, c syscall.RawConn) error) NWCOption {
+	return func(c *NWCClient) { c.dialControl = control }
 }
 
 // WithNWCNow sets the clock the client reads: the created_at of its
@@ -255,6 +265,12 @@ func (c *NWCClient) dial(u *url.URL) (*Connection, error) {
 		cp := *c.connCfg
 		cp.Signer, cp.SigningKeyHex = nil, ""
 		cfg = &cp
+	}
+	if c.dialControl != nil {
+		if cfg == nil {
+			cfg = DefaultConnectionConfig()
+		}
+		cfg.Dial = withControl(cfg.Dial, c.dialControl)
 	}
 	return NewConnection(context.Background(), u, cfg)
 }

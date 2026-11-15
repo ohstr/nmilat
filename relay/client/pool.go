@@ -52,6 +52,11 @@ type PoolConfig struct {
 	// reconnects after the backoff.
 	MaxMessageBytes int64
 
+	// Dial, if set, adds handshake headers and a custom dialer, or a
+	// Control that approves each resolved address before it is dialed
+	// (see DialOptions). It is not modified.
+	Dial *DialOptions
+
 	// Logf receives connection messages.
 	Logf func(format string, args ...any)
 }
@@ -186,7 +191,7 @@ func (p *Pool) run(ctx context.Context, u *url.URL) {
 	key := u.String()
 	backoff := time.Second
 	for ctx.Err() == nil {
-		conn, err := NewConnection(ctx, u, &ConnectionConfig{Signer: p.cfg.Signer, MaxMessageBytes: p.cfg.MaxMessageBytes})
+		conn, err := NewConnection(ctx, u, &ConnectionConfig{Signer: p.cfg.Signer, MaxMessageBytes: p.cfg.MaxMessageBytes, Dial: p.cfg.Dial})
 		if err != nil {
 			p.mu.Lock()
 			p.attempted[key] = true

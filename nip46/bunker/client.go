@@ -72,6 +72,11 @@ type ClientOptions struct {
 	// client's own pool; zero is relayclient.DefaultMaxMessageBytes. A
 	// caller's Pool keeps its own.
 	MaxMessageBytes int64
+	// Dial, if set, is how the client's own pool dials its relays:
+	// handshake headers, a custom dialer, or a Control that approves each
+	// resolved address (relayclient.DialOptions). A caller's Pool keeps
+	// its own.
+	Dial *relayclient.DialOptions
 }
 
 // AuthChallenge is a signer asking the user to open URL before it answers
@@ -202,7 +207,7 @@ func newClient(signerPub string, relays []string, opts ClientOptions) (*Client, 
 		}
 		c.pool = relayclient.NewSharedPool(relayclient.SharedPoolConfig{
 			Auth: key, AuthOnChallenge: true, Logf: logf,
-			Connection: &relayclient.ConnectionConfig{MaxMessageBytes: opts.MaxMessageBytes},
+			Connection: &relayclient.ConnectionConfig{MaxMessageBytes: opts.MaxMessageBytes, Dial: opts.Dial},
 		})
 		c.ownPool = true
 	}

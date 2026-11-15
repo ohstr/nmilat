@@ -8,6 +8,8 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `relayclient.DialOptions.Control`, which approves each address a relay dial resolves to (`net.Dialer.Control`), so a public name that resolves to an internal address can be refused; `SharedPoolConfig.DialControl` does the same per relay, and `PoolConfig.Dial`, `WithNWCDialControl`, `bunker.ServerConfig.Dial` and `bunker.ClientOptions.Dial` carry it to the other connections. Setting `Control` with `NetDialContext` fails the dial with `ErrDialControlWithDialer`.
+
 - Adds `relayclient.SharedPool.FetchWithReport`, which returns each relay's `FetchOutcome` (`eose`, `closed`, `auth-required`, `auth-failed`, `timeout`, `unreachable`, with the reason) next to the events. `FetchReport.Require(k)` fails with `ErrFetchIncomplete` unless k relays sent EOSE, so a caller tells "nothing announced" from "no relay answered"; `Fetch` is unchanged. (8cb03d5)
 - Adds `nip46/bunker/bunkertest.SendAuthURL`, which sends an auth challenge `Call.SendAuthURL` would refuse, such as a `javascript:` URL, so a test builds a misbehaving signer on `bunker.Server` to prove its client refuses it. `Call.SendAuthURL` and the `nip46` builders stay strict. (a22c73f)
 - Adds `relayclient.Subscription.Ready` (every relay registered the subscription, refused it or is down) and `SubscribeRequest.WaitReady`, and `Pool.SyncedConn` and `WaitSynced`, so an ephemeral event published afterwards is not lost to a relay that registers a REQ late. Adds `bunker.Server.WaitReady` and `Pairing.Ready`. (9b2d806)

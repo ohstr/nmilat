@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/ohstr/nmilat/keys"
@@ -61,6 +62,15 @@ type SharedPoolConfig struct {
 	// relay's connections read no more than it says it accepts; see
 	// ConnectionConfig.RelayMaxMessageLength.
 	RelayMaxMessageLength func(relay string) int64
+	// DialControl, if set, approves each address a relay's connection is
+	// about to dial, after name resolution (see DialOptions.Control), and
+	// is told which relay it is for: an application refuses internal
+	// addresses for the relays peers name and lets its own through. An
+	// error fails that attempt, which the pool retries after its backoff.
+	// It runs after Connection's own Dial.Control, if any, and needs the
+	// default dialer (no Dial.NetDialContext).
+	DialControl func(relay, network, address string, c syscall.RawConn) error
+
 	// DialTimeout bounds one connection attempt (TCP, TLS and WebSocket
 	// handshake). Zero is DefaultPoolDialTimeout.
 	DialTimeout time.Duration
@@ -407,6 +417,12 @@ func (r *poolRelay) dialConfig() *ConnectionConfig {
 	cfg.RelayMaxMessageLength = 0
 	if f := r.p.cfg.RelayMaxMessageLength; f != nil {
 		cfg.RelayMaxMessageLength = f(r.url)
+	}
+	if f := r.p.cfg.DialControl; f != nil {
+		relay := r.url
+		cfg.Dial = withControl(cfg.Dial, func(network, address string, c syscall.RawConn) error {
+			return f(relay, network, address, c)
+		})
 	}
 	return &cfg
 }
