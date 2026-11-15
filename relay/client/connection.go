@@ -536,6 +536,10 @@ func (c *Connection) pingLoop() {
 // control over the subscription ID and access to every message
 // type/subscription on the connection, use SubscribeWithID + Read instead —
 // don't mix the two consumption styles on the same Connection concurrently.
+//
+// done closes together with events, while events may still hold buffered
+// EVENTs: read events until it is closed to get every one, and use done
+// only to learn that the subscription ended.
 func (c *Connection) Subscribe(filter *nip01.SubscriptionFilterGroup) (subID string, events <-chan *wire.EventSubscriptionResponse, done <-chan struct{}) {
 	subID = uuid.NewString()
 	sd := &subDispatch{
