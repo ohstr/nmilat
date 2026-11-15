@@ -50,10 +50,17 @@ type SharedPoolConfig struct {
 	Accept func(*nip01.Event) error
 
 	// Connection is the base configuration of every connection: TLS
-	// roots, handshake headers, a dialer, ping and write timeouts. Its
-	// Signer and SigningKeyHex are ignored (see Auth), and HandshakeTimeout
-	// is DialTimeout. It is not modified.
+	// roots, handshake headers, a dialer, ping and write timeouts, the
+	// read limit (MaxMessageBytes). Its Signer and SigningKeyHex are
+	// ignored (see Auth), HandshakeTimeout is DialTimeout, and
+	// RelayMaxMessageLength comes from RelayMaxMessageLength below. It is
+	// not modified.
 	Connection *ConnectionConfig
+	// RelayMaxMessageLength, if set, returns a relay's NIP-11
+	// max_message_length when the caller knows it (zero when not), so the
+	// relay's connections read no more than it says it accepts; see
+	// ConnectionConfig.RelayMaxMessageLength.
+	RelayMaxMessageLength func(relay string) int64
 	// DialTimeout bounds one connection attempt (TCP, TLS and WebSocket
 	// handshake). Zero is DefaultPoolDialTimeout.
 	DialTimeout time.Duration
@@ -397,6 +404,10 @@ func (r *poolRelay) dialConfig() *ConnectionConfig {
 	}
 	cfg.Signer, cfg.SigningKeyHex = nil, ""
 	cfg.HandshakeTimeout = r.p.cfg.DialTimeout
+	cfg.RelayMaxMessageLength = 0
+	if f := r.p.cfg.RelayMaxMessageLength; f != nil {
+		cfg.RelayMaxMessageLength = f(r.url)
+	}
 	return &cfg
 }
 

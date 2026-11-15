@@ -48,6 +48,11 @@ type ServerConfig struct {
 	// It never receives decrypted content or key material.
 	Logf func(format string, args ...any)
 
+	// MaxMessageBytes is the largest message read from a relay; zero is
+	// relayclient.DefaultMaxMessageBytes. A larger one drops that relay's
+	// connection until it reconnects.
+	MaxMessageBytes int64
+
 	// Now overrides the clock, for tests.
 	Now func() time.Time
 
@@ -165,7 +170,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		Kinds: []int{nip46.KindRequest},
 		Tags:  map[string][]string{"p": {transportPub}},
 	})
-	s.pool, _ = relayclient.NewPool(relayclient.PoolConfig{Filter: filter, OnEvent: s.handleEvent, Signer: relayclient.KeySigner(transport), Logf: cfg.Logf})
+	s.pool, _ = relayclient.NewPool(relayclient.PoolConfig{Filter: filter, OnEvent: s.handleEvent, Signer: relayclient.KeySigner(transport), Logf: cfg.Logf, MaxMessageBytes: cfg.MaxMessageBytes})
 	return s, nil
 }
 

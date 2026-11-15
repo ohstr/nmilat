@@ -17,6 +17,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/ohstr/nmilat/nip01"
+	relayclient "github.com/ohstr/nmilat/relay/client"
 )
 
 const writerKey = "5b1d2a6cbd5c1e1f6f1d0b4f0f4d6a3e2c1b0a9f8e7d6c5b4a39281706f5e4d3"
@@ -124,6 +125,7 @@ func dial(url string, events *atomic.Int64, onLive func(time.Duration)) (*conn, 
 	if err != nil {
 		return nil, err
 	}
+	ws.SetReadLimit(relayclient.DefaultMaxMessageBytes)
 	c := &conn{ws: ws, waiters: map[string]chan string{}, events: events, onLive: onLive}
 	go c.read()
 	return c, nil

@@ -249,7 +249,9 @@ func NewSession(id int64, conn *websocket.Conn, sc *SessionContext, maxMessageLe
 		negentropySessions: make(map[string]*nip77.Negentropy),
 	}
 
-	if maxMessageLength == 0 {
+	// Gorilla reads without a limit at zero or less, so neither may stand.
+	// The upgrader offers no compression, so this bounds the message too.
+	if maxMessageLength <= 0 {
 		maxMessageLength = wsDefaultReadLimit
 	}
 	conn.SetReadLimit(maxMessageLength)

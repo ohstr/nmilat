@@ -68,6 +68,10 @@ type ClientOptions struct {
 	OnAuthChallenge func(AuthChallenge)
 	// Logf receives relay connection messages.
 	Logf func(format string, args ...any)
+	// MaxMessageBytes is the largest message read from a relay on the
+	// client's own pool; zero is relayclient.DefaultMaxMessageBytes. A
+	// caller's Pool keeps its own.
+	MaxMessageBytes int64
 }
 
 // AuthChallenge is a signer asking the user to open URL before it answers
@@ -196,7 +200,10 @@ func newClient(signerPub string, relays []string, opts ClientOptions) (*Client, 
 		if logf == nil {
 			logf = func(string, ...any) {}
 		}
-		c.pool = relayclient.NewSharedPool(relayclient.SharedPoolConfig{Auth: key, AuthOnChallenge: true, Logf: logf})
+		c.pool = relayclient.NewSharedPool(relayclient.SharedPoolConfig{
+			Auth: key, AuthOnChallenge: true, Logf: logf,
+			Connection: &relayclient.ConnectionConfig{MaxMessageBytes: opts.MaxMessageBytes},
+		})
 		c.ownPool = true
 	}
 	return c, nil

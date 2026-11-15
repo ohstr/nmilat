@@ -47,6 +47,11 @@ type PoolConfig struct {
 	Dedupe     bool
 	DedupeSize int
 
+	// MaxMessageBytes is the largest message read from a relay; zero is
+	// DefaultMaxMessageBytes. A larger one drops that connection, which
+	// reconnects after the backoff.
+	MaxMessageBytes int64
+
 	// Logf receives connection messages.
 	Logf func(format string, args ...any)
 }
@@ -181,7 +186,7 @@ func (p *Pool) run(ctx context.Context, u *url.URL) {
 	key := u.String()
 	backoff := time.Second
 	for ctx.Err() == nil {
-		conn, err := NewConnection(ctx, u, &ConnectionConfig{Signer: p.cfg.Signer})
+		conn, err := NewConnection(ctx, u, &ConnectionConfig{Signer: p.cfg.Signer, MaxMessageBytes: p.cfg.MaxMessageBytes})
 		if err != nil {
 			p.mu.Lock()
 			p.attempted[key] = true
