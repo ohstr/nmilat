@@ -141,6 +141,10 @@ func TestRateLimitedEventBurst(t *testing.T) {
 			t.Fatalf("event %d past the burst: accepted %v, %q", i, ok.Accepted, ok.Message)
 		}
 	}
+	// The relay counts an event after sending its OK: wait for the last.
+	for deadline := time.Now().Add(5 * time.Second); obs.reasons[ReasonRateLimited].Load() < 300-limit && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
 	if got := obs.reasons[ReasonRateLimited].Load(); got != 300-limit {
 		t.Fatalf("observer counted %d rate-limited, want %d", got, 300-limit)
 	}
