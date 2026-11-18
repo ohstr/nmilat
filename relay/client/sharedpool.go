@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -57,6 +58,11 @@ type SharedPoolConfig struct {
 	// id and signature (nip01 Verify without proof of work). An application
 	// that reads unsigned events (SNP-01 notes) supplies its own check.
 	Accept func(*nip01.Event) error
+	// AcceptRaw, when set, admits a received event in place of Accept,
+	// given also the event's JSON exactly as the relay sent it: a reader
+	// stricter than encoding/json (no duplicate or case-variant keys, valid
+	// UTF-8) reads raw and refuses what it does not take.
+	AcceptRaw func(raw json.RawMessage, ev *nip01.Event) error
 
 	// Connection is the base configuration of every connection: TLS
 	// roots, handshake headers, a dialer, ping and write timeouts, the
@@ -194,6 +200,8 @@ type SubscribeRequest struct {
 type RelayEvent struct {
 	Relay string
 	Event *nip01.Event
+	// Raw is the event's JSON exactly as the relay sent it.
+	Raw json.RawMessage
 }
 
 // RelayHealth is one relay's state as a SharedPool sees it.
@@ -784,18 +792,26 @@ func (r *poolRelay) sub(id string) *Subscription {
 	return r.subs[id]
 }
 
+// accept runs AcceptRaw on m when it is set, else Accept.
+func (p *SharedPool) accept(m *wire.EventSubscriptionResponse) error {
+	if p.cfg.AcceptRaw != nil {
+		return p.cfg.AcceptRaw(m.Raw, m.Event)
+	}
+	return p.cfg.Accept(m.Event)
+}
+
 func (r *poolRelay) event(ctx context.Context, m *wire.EventSubscriptionResponse) {
 	s := r.sub(m.SubscriptionID)
 	if s == nil || m.Event == nil {
 		return
 	}
-	if !s.matches(m.Event) || r.p.cfg.Accept(m.Event) != nil {
+	if !s.matches(m.Event) || r.p.accept(m) != nil {
 		r.mu.Lock()
 		r.health.Invalid++
 		r.mu.Unlock()
 		return
 	}
-	if s.deliver(ctx, r.url, m.Event) {
+	if s.deliver(ctx, r.url, m.Event, m.Raw) {
 		r.mu.Lock()
 		r.health.Received++
 		r.mu.Unlock()
@@ -1254,7 +1270,7 @@ func (s *Subscription) matches(ev *nip01.Event) bool {
 
 // deliver hands an event over once; it reports whether it was new. It
 // waits while the buffer is full.
-func (s *Subscription) deliver(ctx context.Context, relay string, ev *nip01.Event) bool {
+func (s *Subscription) deliver(ctx context.Context, relay string, ev *nip01.Event, raw json.RawMessage) bool {
 	s.mu.Lock()
 	if _, dup := s.seen[ev.ID]; dup {
 		s.mu.Unlock()
@@ -1284,7 +1300,7 @@ func (s *Subscription) deliver(ctx context.Context, relay string, ev *nip01.Even
 	default:
 	}
 	select {
-	case s.out <- RelayEvent{Relay: relay, Event: ev}:
+	case s.out <- RelayEvent{Relay: relay, Event: ev, Raw: raw}:
 		return true
 	case <-s.done:
 	case <-ctx.Done():

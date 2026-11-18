@@ -43,6 +43,9 @@ type scriptRelay struct {
 	noEOSE     bool
 	closeReq   string
 	refuseAuth string
+	// rawEvents are sent verbatim, in order, to every REQ before the
+	// stored events, whatever its filters.
+	rawEvents []json.RawMessage
 
 	mu     sync.Mutex
 	events []*nip01.Event
@@ -149,6 +152,9 @@ func newScriptRelay(t *testing.T, r *scriptRelay, tlsOn bool) *scriptRelay {
 					continue
 				}
 				register := func() {
+					for _, raw := range r.rawEvents {
+						c.send(&wire.EventSubscriptionResponse{SubscriptionID: p.SubscriptionID, EventBytes: raw})
+					}
 					for _, ev := range r.query(p.Filters) {
 						c.send(&wire.EventSubscriptionResponse{SubscriptionID: p.SubscriptionID, Event: ev})
 					}

@@ -3,6 +3,7 @@ package wire
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/ohstr/nmilat/nip01"
@@ -606,5 +607,57 @@ func TestNegErrResponse_RoundTrip(t *testing.T) {
 	}
 	if extra.SubscriptionID != "sub1" || extra.Code != "blocked: too many query results" {
 		t.Errorf("unexpected result with trailing field: %+v", extra)
+	}
+}
+
+// TestRawEventBytes: a read EVENT or AUTH keeps the event's exact bytes,
+// which encoding/json reads leniently (duplicate and case-variant keys,
+// invalid UTF-8), so a caller can read them with a stricter reader.
+func TestRawEventBytes(t *testing.T) {
+	events := []string{
+		`{"kind":1,"content":"a","content":"b","tags":[]}`,
+		`{"kind":1,"Content":"evil","content":"a","tags":[]}`,
+		"{\"kind\":1,\"content\":\"\xff\xfe\",\"tags\":[]}",
+		` { "kind" : 1 , "content":"aA" } `,
+	}
+	for _, ev := range events {
+		var esr ClientPayload
+		if err := json.Unmarshal([]byte(`["EVENT","s",`+ev+`]`), &esr); err != nil {
+			t.Fatalf("%q: %v", ev, err)
+		}
+		r, ok := esr.SubscriptionResponse.(*EventSubscriptionResponse)
+		if !ok || string(r.Raw) != strings.TrimSpace(ev) || r.Event == nil {
+			t.Fatalf("response raw %q, want %q", r.Raw, ev)
+		}
+
+		for _, typ := range []string{"EVENT", "AUTH"} {
+			var rp RelayPayload
+			if err := json.Unmarshal([]byte(`["`+typ+`",`+ev+`]`), &rp); err != nil {
+				t.Fatalf("%s %q: %v", typ, ev, err)
+			}
+			var raw json.RawMessage
+			switch p := rp.Packet.(type) {
+			case *EventPacket:
+				raw = p.Raw
+			case *AuthPacket:
+				raw = p.Raw
+			}
+			if string(raw) != strings.TrimSpace(ev) {
+				t.Fatalf("%s raw %q, want %q", typ, raw, ev)
+			}
+		}
+	}
+
+	// The lenient reading the raw bytes let a caller refuse.
+	var esr ClientPayload
+	_ = json.Unmarshal([]byte(`["EVENT","s",`+events[1]+`]`), &esr)
+	if got := esr.SubscriptionResponse.(*EventSubscriptionResponse).Event.Content; got != "a" {
+		t.Fatalf("encoding/json read content %q", got)
+	}
+
+	// Raw is not written: a built response sends its event.
+	out, err := (&EventSubscriptionResponse{SubscriptionID: "s", Event: &nip01.Event{Kind: 1}, Raw: json.RawMessage(`{"x":1}`)}).MarshalJSON()
+	if err != nil || strings.Contains(string(out), `"x"`) {
+		t.Fatalf("raw written: %s %v", out, err)
 	}
 }

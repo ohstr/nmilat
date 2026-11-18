@@ -8,6 +8,8 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `Raw`, the event's JSON exactly as received, to `wire.EventSubscriptionResponse`, `wire.EventPacket`, `wire.AuthPacket` and `relayclient.RelayEvent`, and `SharedPoolConfig.AcceptRaw`, which admits an event given those bytes. A caller can read an event with a reader stricter than encoding/json, which folds key case and keeps the last of two keys.
+
 - Adds `SharedPoolConfig.IdleTimeout`, which closes and forgets a relay with no subscription, publication, fetch or authentication for that long, and `MaxRelays`, which bounds the relays besides the pinned ones by evicting the least recently used idle one (failing with `ErrTooManyRelays` when all are in use). `Pinned`, `Pin` and `Unpin` keep the operator's own relays out of both, so relays named by peers no longer pile up for the life of the pool. (73dc849)
 
 - Adds `relayclient.DialOptions.Control`, which approves each address a relay dial resolves to (`net.Dialer.Control`), so a public name that resolves to an internal address can be refused; `SharedPoolConfig.DialControl` does the same per relay, and `PoolConfig.Dial`, `WithNWCDialControl`, `bunker.ServerConfig.Dial` and `bunker.ClientOptions.Dial` carry it to the other connections. Setting `Control` with `NetDialContext` fails the dial with `ErrDialControlWithDialer`. (95c809d)
