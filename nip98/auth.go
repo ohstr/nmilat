@@ -72,7 +72,8 @@ type Options struct {
 	Window time.Duration
 
 	// Seen, when set, refuses an event id it has already accepted within
-	// the window (ErrReplayed): each login works once. An id is recorded
+	// the window (ErrReplayed): each login works once. It holds a quota of
+	// ids per pubkey (ErrReplayKeyQuota). An id is recorded
 	// only after every other check passed, so a forged or refused event
 	// never takes a place in it. Share one Seen across the handlers that
 	// accept the same logins.
@@ -264,7 +265,7 @@ func verifyEvent(event *nip01.Event, reqURL, reqMethod string, opts Options, pub
 	// 7. Once only: the id is spent for as long as the event could still
 	// pass the window.
 	if opts.Seen != nil {
-		if err := opts.Seen.Use(event.ID, time.Unix(int64(event.CreatedAt), 0).Add(window+time.Second), nowT); err != nil {
+		if err := opts.Seen.UseKey(event.PubKey, event.ID, time.Unix(int64(event.CreatedAt), 0).Add(window+time.Second), nowT); err != nil {
 			return "", err
 		}
 	}
