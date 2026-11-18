@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ohstr/nmilat/internal/strictjson"
 	"github.com/ohstr/nmilat/nip01"
 )
 
@@ -114,6 +115,40 @@ func DecodeEvent(s string) (*nip01.Event, error) {
 	return &ev, nil
 }
 
+// DecodeEventStrict is DecodeEvent reading only one spelling of an event,
+// so that the bytes are never two events to two readers. s must be the
+// canonical standard padded base64 of the event's JSON (no whitespace or
+// line break, no URL-safe alphabet, padding written, pad bits zero), and
+// the JSON must be valid UTF-8 with each key once, compared byte for byte,
+// only the seven NIP-01 keys, integer literals for created_at and kind and
+// kind at most 65535. Anything else is ErrInvalidNIP98Event. It does not
+// verify the event; VerifyEvent with Options.Strict checks its tags.
+func DecodeEventStrict(s string) (*nip01.Event, error) {
+	b, err := decodeCanonical(s)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidNIP98Event, err)
+	}
+	ev, err := strictjson.ReadEvent(b)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidNIP98Event, err)
+	}
+	return ev, nil
+}
+
+var errNotCanonical = errors.New("not canonical padded standard base64")
+
+// decodeCanonical decodes s only if encoding the result gives s back.
+func decodeCanonical(s string) ([]byte, error) {
+	if len(s) > MaxHeader {
+		return nil, errNotCanonical
+	}
+	b, err := base64.StdEncoding.Strict().DecodeString(s)
+	if err != nil || base64.StdEncoding.EncodedLen(len(b)) != len(s) || base64.StdEncoding.EncodeToString(b) != s {
+		return nil, errNotCanonical
+	}
+	return b, nil
+}
+
 // AuthHeader is the Authorization header value for ev: "Nostr <base64>".
 func AuthHeader(ev *nip01.Event) (string, error) {
 	enc, err := EncodeEvent(ev)
@@ -131,6 +166,16 @@ func ParseAuthHeader(v string) (*nip01.Event, error) {
 		return nil, ErrMissingAuthHeader
 	}
 	return DecodeEvent(enc)
+}
+
+// ParseAuthHeaderStrict is ParseAuthHeader reading the event with
+// DecodeEventStrict.
+func ParseAuthHeaderStrict(v string) (*nip01.Event, error) {
+	enc, ok := strings.CutPrefix(v, AuthScheme)
+	if !ok || enc == "" || len(v) > MaxHeader {
+		return nil, ErrMissingAuthHeader
+	}
+	return DecodeEventStrict(enc)
 }
 
 // VerifyEvent runs Verify's checks on an auth event already decoded, against

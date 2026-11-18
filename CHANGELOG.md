@@ -8,6 +8,8 @@ privacy and performance fixes.
 
 ### Added
 
+- Adds `nip98.Options.Strict`, `DecodeEventStrict` and `ParseAuthHeaderStrict`, which read an auth event in one spelling only: canonical padded base64, valid UTF-8 JSON with each NIP-01 key once and no other, kind at most 65535, and (under `Strict`) exactly one `u` and `method` tag and at most one lowercase-hex `payload` tag. The default reading is unchanged, so a header two readers would decode differently can now be refused.
+
 - Adds `Raw`, the event's JSON exactly as received, to `wire.EventSubscriptionResponse`, `wire.EventPacket`, `wire.AuthPacket` and `relayclient.RelayEvent`, and `SharedPoolConfig.AcceptRaw`, which admits an event given those bytes. A caller can read an event with a reader stricter than encoding/json, which folds key case and keeps the last of two keys.
 
 - Adds `SharedPoolConfig.IdleTimeout`, which closes and forgets a relay with no subscription, publication, fetch or authentication for that long, and `MaxRelays`, which bounds the relays besides the pinned ones by evicting the least recently used idle one (failing with `ErrTooManyRelays` when all are in use). `Pinned`, `Pin` and `Unpin` keep the operator's own relays out of both, so relays named by peers no longer pile up for the life of the pool. (73dc849)

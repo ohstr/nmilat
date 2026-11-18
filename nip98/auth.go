@@ -14,10 +14,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/ohstr/nmilat/internal/strictjson"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/utils"
 )
@@ -89,6 +91,16 @@ type Options struct {
 
 	// Now overrides the clock, for tests.
 	Now func() time.Time
+
+	// Strict reads the Authorization header with ParseAuthHeaderStrict
+	// (canonical base64; valid UTF-8 JSON with each key once, compared
+	// exactly, only the NIP-01 keys, kind at most 65535) and requires
+	// exactly one u tag, exactly one method tag and at most one payload
+	// tag, whose value is 64 lowercase hex. A refused header is
+	// ErrMissingAuthHeader for its base64 and ErrInvalidNIP98Event for the
+	// rest. VerifyEvent applies the tag rules only: decode with
+	// DecodeEventStrict for the others.
+	Strict bool
 }
 
 // VerifyAuthHeader validates an incoming HTTP request against the NIP-98 spec,
@@ -127,6 +139,22 @@ func verify(r *http.Request, opts Options, pubkeyAllowed func(pubkey string) boo
 	if len(authHeader) < 7 || len(authHeader) > MaxHeader || authHeader[:6] != "Nostr " {
 		return "", ErrMissingAuthHeader
 	}
+	reqURL := utils.GetFullHTTPURL(r)
+	if opts.ExpectURL != "" {
+		reqURL = opts.ExpectURL
+	}
+
+	if opts.Strict {
+		b, err := decodeCanonical(authHeader[6:])
+		if err != nil {
+			return "", fmt.Errorf("%w: %w", ErrMissingAuthHeader, err)
+		}
+		event, err := strictjson.ReadEvent(b)
+		if err != nil {
+			return "", fmt.Errorf("%w: %w", ErrInvalidNIP98Event, err)
+		}
+		return verifyEvent(event, reqURL, r.Method, opts, pubkeyAllowed)
+	}
 
 	payloadJSON, err := base64.StdEncoding.DecodeString(authHeader[6:])
 	if err != nil {
@@ -136,11 +164,6 @@ func verify(r *http.Request, opts Options, pubkeyAllowed func(pubkey string) boo
 	var event nip01.Event
 	if err := json.Unmarshal(payloadJSON, &event); err != nil {
 		return "", ErrInvalidNIP98Event
-	}
-
-	reqURL := utils.GetFullHTTPURL(r)
-	if opts.ExpectURL != "" {
-		reqURL = opts.ExpectURL
 	}
 	return verifyEvent(&event, reqURL, r.Method, opts, pubkeyAllowed)
 }
@@ -152,6 +175,10 @@ func verifyEvent(event *nip01.Event, reqURL, reqMethod string, opts Options, pub
 	// a key sent in upper case would otherwise verify and come back as sent, a
 	// second name for one key in whatever a caller keys on it (limits, maps, logs)
 	if event.Kind != KindHTTPAuth || !lowerHex64(event.PubKey) {
+		return "", ErrInvalidNIP98Event
+	}
+
+	if opts.Strict && !strictTags(event.Tags) {
 		return "", ErrInvalidNIP98Event
 	}
 
@@ -243,6 +270,34 @@ func verifyEvent(event *nip01.Event, reqURL, reqMethod string, opts Options, pub
 	}
 
 	return event.PubKey, nil
+}
+
+// strictTags: exactly one u and one method tag, at most one payload tag,
+// each with a value, the payload's 64 lowercase hex.
+func strictTags(tags [][]string) bool {
+	var u, method, payload int
+	for _, tag := range tags {
+		if len(tag) == 0 {
+			continue
+		}
+		switch tag[0] {
+		case "u":
+			u++
+		case "method":
+			method++
+		case "payload":
+			payload++
+			if len(tag) >= 2 && !lowerHex64(tag[1]) {
+				return false
+			}
+		default:
+			continue
+		}
+		if len(tag) < 2 {
+			return false
+		}
+	}
+	return u == 1 && method == 1 && payload <= 1
 }
 
 // maxUnix bounds created_at so the int64 comparisons above can't overflow.
