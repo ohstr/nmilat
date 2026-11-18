@@ -8,11 +8,11 @@ privacy and performance fixes.
 
 ### Added
 
-- Adds `nip98.NewSeenIDsWith` and `SeenConfig`: a replay cache with a quota of live ids per pubkey (`ErrReplayKeyQuota`), a reserve kept for `Priority` pubkeys (`ErrReplayCacheReserved`, which matches `ErrReplayCacheFull`) and sharded locks, and `SeenIDs.UseKey`, which records an id under its pubkey. A flood of logins from throwaway keys no longer locks every key out.
+- Adds `nip98.NewSeenIDsWith` and `SeenConfig`: a replay cache with a quota of live ids per pubkey (`ErrReplayKeyQuota`), a reserve kept for `Priority` pubkeys (`ErrReplayCacheReserved`, which matches `ErrReplayCacheFull`) and sharded locks, and `SeenIDs.UseKey`, which records an id under its pubkey. A flood of logins from throwaway keys no longer locks every key out. (b763d88)
 
-- Adds `nip98.Options.Strict`, `DecodeEventStrict` and `ParseAuthHeaderStrict`, which read an auth event in one spelling only: canonical padded base64, valid UTF-8 JSON with each NIP-01 key once and no other, kind at most 65535, and (under `Strict`) exactly one `u` and `method` tag and at most one lowercase-hex `payload` tag. The default reading is unchanged, so a header two readers would decode differently can now be refused.
+- Adds `nip98.Options.Strict`, `DecodeEventStrict` and `ParseAuthHeaderStrict`, which read an auth event in one spelling only: canonical padded base64, valid UTF-8 JSON with each NIP-01 key once and no other, kind at most 65535, and (under `Strict`) exactly one `u` and `method` tag and at most one lowercase-hex `payload` tag. The default reading is unchanged, so a header two readers would decode differently can now be refused. (5415288)
 
-- Adds `Raw`, the event's JSON exactly as received, to `wire.EventSubscriptionResponse`, `wire.EventPacket`, `wire.AuthPacket` and `relayclient.RelayEvent`, and `SharedPoolConfig.AcceptRaw`, which admits an event given those bytes. A caller can read an event with a reader stricter than encoding/json, which folds key case and keeps the last of two keys.
+- Adds `Raw`, the event's JSON exactly as received, to `wire.EventSubscriptionResponse`, `wire.EventPacket`, `wire.AuthPacket` and `relayclient.RelayEvent`, and `SharedPoolConfig.AcceptRaw`, which admits an event given those bytes. A caller can read an event with a reader stricter than encoding/json, which folds key case and keeps the last of two keys. (ace52db)
 
 - Adds `SharedPoolConfig.IdleTimeout`, which closes and forgets a relay with no subscription, publication, fetch or authentication for that long, and `MaxRelays`, which bounds the relays besides the pinned ones by evicting the least recently used idle one (failing with `ErrTooManyRelays` when all are in use). `Pinned`, `Pin` and `Unpin` keep the operator's own relays out of both, so relays named by peers no longer pile up for the life of the pool. (73dc849)
 
@@ -724,7 +724,7 @@ privacy and performance fixes.
 
 ### Changed
 
-- Changes `nip98.SeenIDs` to expire ids by whole seconds, so a full cache refuses in constant time instead of sweeping every id under one lock on each call, and `Options.Seen` to hold each pubkey to `DefaultSeenPerKey` (256) live logins unless `SeenConfig.PerKey` says otherwise.
+- Changes `nip98.SeenIDs` to expire ids by whole seconds, so a full cache refuses in constant time instead of sweeping every id under one lock on each call, and `Options.Seen` to hold each pubkey to `DefaultSeenPerKey` (256) live logins unless `SeenConfig.PerKey` says otherwise. (b763d88)
 
 - Changes `bunker.Server` to run one app's requests concurrently, so a request its `Policy` holds for approval no longer blocks the app's other requests; only a client's connect and logout still reach the policy one at a time. A policy must now synchronise its own per-client state, such as a quota. (39249eb)
 - Changes `bunker.ParseURI` (and so `Dial`) to refuse a relay that is not a ws:// or wss:// URL, or has no scheme, instead of skipping it or reading it as wss://, and a signer key not on the curve. Every refusal wraps the new `ErrInvalidURI`. (f64c2b0)
