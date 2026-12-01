@@ -15,7 +15,7 @@ func TestFilterTagMatchesFirstValueOnly(t *testing.T) {
 	}{
 		{[]string{"id1"}, true},
 		{[]string{"wss://relay.example/"}, false}, // a relay hint is not the tag's value
-		{[]string{"reply"}, false},                 // nor is a marker
+		{[]string{"reply"}, false},                // nor is a marker
 		{[]string{"x", "id1"}, true},
 	}
 	for _, c := range cases {
