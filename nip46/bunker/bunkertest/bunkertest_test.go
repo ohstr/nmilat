@@ -82,7 +82,7 @@ func TestSendAuthURLUnchecked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	ev := &nip01.Event{Kind: 1, Content: "x", Tags: [][]string{}, CreatedAt: 1700000000}
 	done := make(chan error, 1)
 	go func() { done <- c.Sign(ctx, ev) }()

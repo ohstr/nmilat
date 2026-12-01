@@ -44,7 +44,7 @@ func newSendingRelay(t *testing.T, msg []byte, compress bool) *sendingRelay {
 		if err != nil {
 			return
 		}
-		defer ws.Close()
+		defer func() { _ = ws.Close() }()
 		r.conns.Add(1)
 		r.mu.Lock()
 		r.extensions = append(r.extensions, req.Header.Get("Sec-WebSocket-Extensions"))
@@ -331,7 +331,7 @@ func TestSharedPoolDeliversLargeEventFromRealRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ws.Close()
+	defer func() { _ = ws.Close() }()
 	if ext := resp.Header.Get("Sec-WebSocket-Extensions"); ext != "" {
 		t.Errorf("the relay negotiated %q", ext)
 	}

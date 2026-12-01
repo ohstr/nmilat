@@ -28,7 +28,7 @@ func headerRecordingServer(t *testing.T, tlsOn bool, got chan<- http.Header) *ht
 		if err != nil {
 			return
 		}
-		defer c.Close()
+		defer func() { _ = c.Close() }()
 		for {
 			if _, _, err := c.ReadMessage(); err != nil {
 				return

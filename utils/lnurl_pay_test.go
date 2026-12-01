@@ -62,7 +62,7 @@ func lnurlServer(t *testing.T, handler func(w http.ResponseWriter, r *http.Reque
 		if handler != nil && handler(w, r) {
 			return
 		}
-		fmt.Fprintf(w, `{"tag":"payRequest","callback":%q,"minSendable":1000,"maxSendable":100000,"metadata":"[[\"text/plain\",\"hi\"]]"}`, srv.URL+"/cb")
+		_, _ = fmt.Fprintf(w, `{"tag":"payRequest","callback":%q,"minSendable":1000,"maxSendable":100000,"metadata":"[[\"text/plain\",\"hi\"]]"}`, srv.URL+"/cb")
 	}))
 	t.Cleanup(srv.Close)
 	return srv, "alice@" + strings.TrimPrefix(srv.URL, "https://")
