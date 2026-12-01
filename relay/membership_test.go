@@ -160,8 +160,11 @@ func newMembershipEnabledTestSession(t *testing.T) *Session {
 	store := newStore(t)
 	cfg := defaultSessionConfig()
 	cfg.PrivKey = authTestPrivKey
+	// A URL, so mustSignedAuthEvent's AUTH has a relay to name: with none,
+	// every AUTH fails its relay-tag check.
 	sc := NewSessionContext(store, &ClientInfo{}, &nip11.Metadata{
 		Self: authTestPubKey,
+		URL:  "wss://relay.example",
 	}, nil, nil, cfg)
 	sc.membership = NewMembershipService(store)
 	sess := &Session{SessionContext: sc}

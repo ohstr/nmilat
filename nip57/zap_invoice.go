@@ -13,7 +13,7 @@ import (
 // Failure modes specific to RequestZapInvoice.
 var (
 	ErrRecipientDoesNotAcceptZaps = errors.New("nip57: recipient's LNURL provider does not support zaps")
-	ErrAmountOutOfRange           = errors.New("nip57: amount outside the provider's min/maxSendable range")
+	ErrAmountOutOfRange           = utils.ErrAmountOutOfRange
 	ErrCallbackFailed             = utils.ErrPayCallbackFailed
 )
 
@@ -53,11 +53,8 @@ func RequestZapInvoice(ctx context.Context, client *http.Client, p RequestZapInv
 	if !payResp.AllowsNostr || payResp.NostrPubkey == "" {
 		return nil, ErrRecipientDoesNotAcceptZaps
 	}
-	if payResp.MinSendable > 0 && p.AmountMsat < payResp.MinSendable {
-		return nil, fmt.Errorf("%w: %d msat below minimum %d", ErrAmountOutOfRange, p.AmountMsat, payResp.MinSendable)
-	}
-	if payResp.MaxSendable > 0 && p.AmountMsat > payResp.MaxSendable {
-		return nil, fmt.Errorf("%w: %d msat above maximum %d", ErrAmountOutOfRange, p.AmountMsat, payResp.MaxSendable)
+	if err := payResp.CheckAmount(p.AmountMsat); err != nil {
+		return nil, err
 	}
 
 	bech32LNURL, err := utils.EncodeLNURL(utils.GetLud16URL(p.RecipientLud16))

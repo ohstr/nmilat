@@ -7,12 +7,13 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ohstr/nmilat/keys"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/nip47"
-	"github.com/ohstr/nmilat/utils"
 	"github.com/ohstr/nmilat/wire"
 )
 
@@ -39,13 +40,16 @@ func (e *WalletError) Error() string {
 type NWCClient struct {
 	conn         *Connection
 	walletPubkey string
-	appPrivKey   string
+	key          keys.Sealer
 	encryption   string
+	connCfg      *ConnectionConfig
+	dialControl  func(network, address string, c syscall.RawConn) error
 
 	// rest are the usable hints after the one conn is on, in order; a call the
 	// relays it went to leave unanswered moves on to them (waitAnswer).
 	rest       []*url.URL
 	answerWait time.Duration
+	now        func() time.Time // nil: time.Now
 
 	mu       sync.Mutex
 	subs     map[string]*nwcSub
@@ -59,8 +63,39 @@ type NWCClient struct {
 	doneCh chan struct{}
 }
 
+func (c *NWCClient) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
 // NWCOption configures an NWCClient.
 type NWCOption func(*NWCClient)
+
+// WithNWCKey sets the client's connection key as a key object, in place of
+// the pairing's Secret (which may then be empty): the secret stays in the
+// caller's keyring and every request, response and notification is
+// encrypted, signed and opened through it.
+func WithNWCKey(key keys.Sealer) NWCOption { return func(c *NWCClient) { c.key = key } }
+
+// WithNWCConnectionConfig dials every relay hint with cfg: the caller's TLS
+// roots, handshake headers and dialer. Its Signer is not used.
+func WithNWCConnectionConfig(cfg *ConnectionConfig) NWCOption {
+	return func(c *NWCClient) { c.connCfg = cfg }
+}
+
+// WithNWCDialControl approves each address a relay hint resolves to before
+// it is dialed (DialOptions.Control), so a hint naming an internal address,
+// or a public name resolving to one, can be refused. It applies on top of
+// WithNWCConnectionConfig, whose dialer must then be the default one.
+func WithNWCDialControl(control func(network, address string, c syscall.RawConn) error) NWCOption {
+	return func(c *NWCClient) { c.dialControl = control }
+}
+
+// WithNWCNow sets the clock the client reads: the created_at of its
+// requests, and the start of a notification subscription.
+func WithNWCNow(now func() time.Time) NWCOption { return func(c *NWCClient) { c.now = now } }
 
 // WithAnswerWait sets how long the relays a call went to are given to answer
 // before it also goes to the next hint. 0, the default, shares what is left of
@@ -139,6 +174,27 @@ func NewNWCClient(ctx context.Context, pairing *nip47.PairingInfo, encryption st
 	default:
 	}
 
+	c := &NWCClient{
+		walletPubkey: pairing.WalletPubkey,
+		encryption:   encryption,
+		subs:         make(map[string]*nwcSub),
+		notifs:       make(map[string]chan *nip47.Notification),
+		extra:        make(map[int]*Connection),
+		doneCh:       make(chan struct{}),
+	}
+	for _, o := range opts {
+		if o != nil {
+			o(c)
+		}
+	}
+	if c.key == nil {
+		k, err := pairing.Key()
+		if err != nil {
+			return nil, err
+		}
+		c.key = k
+	}
+
 	// Try each hint in order until one connects, rather than only the first.
 	//
 	// This is what makes listing several relays mean failover. It used to dial
@@ -180,7 +236,7 @@ func NewNWCClient(ctx context.Context, pairing *nip47.PairingInfo, encryption st
 			attempts = append(attempts, fmt.Sprintf("%q: invalid url: %v", trimmed, err))
 			continue
 		}
-		candidate, err := Connect(context.Background(), relayURL)
+		candidate, err := c.dial(relayURL)
 		if err != nil {
 			attempts = append(attempts, fmt.Sprintf("%q: %v", trimmed, err))
 			continue
@@ -196,24 +252,34 @@ func NewNWCClient(ctx context.Context, pairing *nip47.PairingInfo, encryption st
 		return nil, fmt.Errorf("connect: no relay could be reached (%s)", strings.Join(attempts, "; "))
 	}
 
-	c := &NWCClient{
-		conn:         conn,
-		walletPubkey: pairing.WalletPubkey,
-		appPrivKey:   pairing.Secret,
-		encryption:   encryption,
-		rest:         rest,
-		subs:         make(map[string]*nwcSub),
-		notifs:       make(map[string]chan *nip47.Notification),
-		extra:        make(map[int]*Connection),
-		doneCh:       make(chan struct{}),
-	}
-	for _, o := range opts {
-		if o != nil {
-			o(c)
-		}
-	}
+	c.conn, c.rest = conn, rest
 	go c.dispatch()
 	return c, nil
+}
+
+// dial connects to one hint with the client's connection config, never
+// letting the connection answer AUTH on its own.
+func (c *NWCClient) dial(u *url.URL) (*Connection, error) {
+	var cfg *ConnectionConfig
+	if c.connCfg != nil {
+		cp := *c.connCfg
+		cp.Signer, cp.SigningKeyHex = nil, ""
+		cfg = &cp
+	}
+	if c.dialControl != nil {
+		if cfg == nil {
+			cfg = DefaultConnectionConfig()
+		}
+		cfg.Dial = withControl(cfg.Dial, c.dialControl)
+	}
+	return NewConnection(context.Background(), u, cfg)
+}
+
+// keyTimeout bounds one decryption through the key, which may be remote.
+const keyTimeout = 30 * time.Second
+
+func (c *NWCClient) keyCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), keyTimeout)
 }
 
 // Close closes the underlying connection and fails every in-flight and any
@@ -307,7 +373,9 @@ func (c *NWCClient) deliver(m *wire.EventSubscriptionResponse) {
 	// unambiguously what scheme to expect back even if the wallet doesn't bother
 	// re-tagging its response with it (most real wallets don't — see
 	// ParseResponseEventWithFallback's own doc comment).
-	resp, err := nip47.ParseResponseEventWithFallback(m.Event, c.appPrivKey, c.encryption)
+	kctx, cancel := c.keyCtx()
+	defer cancel()
+	resp, err := nip47.ParseResponseEventWith(kctx, c.key, m.Event, c.encryption)
 	if err != nil {
 		return
 	}
@@ -367,7 +435,7 @@ func (c *NWCClient) extraConn(i int) (*Connection, error) {
 		return conn, nil
 	}
 	c.mu.Unlock()
-	conn, err := Connect(context.Background(), c.rest[i])
+	conn, err := c.dial(c.rest[i])
 	if err != nil {
 		return nil, err
 	}
@@ -414,10 +482,7 @@ func (c *NWCClient) Notifications(ctx context.Context, bufSize int) (<-chan *nip
 	if bufSize < 1 {
 		bufSize = 1
 	}
-	appPubkey, err := utils.GetPublicKey(c.appPrivKey)
-	if err != nil {
-		return nil, fmt.Errorf("derive app pubkey: %w", err)
-	}
+	appPubkey := c.key.PubKey()
 
 	c.mu.Lock()
 	if c.closed {
@@ -434,7 +499,7 @@ func (c *NWCClient) Notifications(ctx context.Context, bufSize int) (<-chan *nip
 			WithKinds(nip47.KindNWCNotification, nip47.KindNWCLegacyNotification).
 			WithAuthors(c.walletPubkey).
 			WithTag("p", appPubkey).
-			WithSince(uint64(time.Now().Unix())),
+			WithSince(uint64(c.clock().Unix())),
 	)
 	if !c.conn.SubscribeWithID(subID, filters) {
 		c.stopNotifications(subID)
@@ -486,7 +551,9 @@ func (c *NWCClient) deliverNotification(m *wire.EventSubscriptionResponse) bool 
 	if !c.fromWallet(m.Event) {
 		return true
 	}
-	notif, err := nip47.ParseNotificationEvent(m.Event, c.appPrivKey)
+	kctx, cancel := c.keyCtx()
+	defer cancel()
+	notif, err := nip47.ParseNotificationEventWith(kctx, c.key, m.Event)
 	if err != nil {
 		return true
 	}
@@ -577,14 +644,13 @@ func (c *NWCClient) send(ctx context.Context, method string, params any, bufSize
 	}
 	cleanup := func() { c.unregister(subID) }
 
-	reqEvent, err := nip47.NewRequestEvent(c.appPrivKey, c.walletPubkey, method, params, c.encryption, opts...)
+	if c.now != nil {
+		opts = append([]nip47.RequestOption{nip47.WithNow(c.now)}, opts...)
+	}
+	reqEvent, err := nip47.NewRequestEventWith(ctx, c.key, c.walletPubkey, method, params, c.encryption, opts...)
 	if err != nil {
 		cleanup()
 		return nil, func() {}, fmt.Errorf("build request: %w", err)
-	}
-	if err := reqEvent.Sign(c.appPrivKey); err != nil {
-		cleanup()
-		return nil, func() {}, fmt.Errorf("sign request: %w", err)
 	}
 
 	filters := nip01.NewSubscriptionFilterGroup(

@@ -11,24 +11,46 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 
 	btcec "github.com/flokiorg/go-flokicoin/crypto"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/nip44"
 	"github.com/ohstr/nmilat/nip46"
 	relayclient "github.com/ohstr/nmilat/relay/client"
+	"github.com/ohstr/nmilat/utils"
 )
 
 var _ nip46.Key = (*Client)(nil)
 
+// decryptTimeout bounds decrypting one answer, which may wait on a remote
+// key.
+const decryptTimeout = 30 * time.Second
+
 // ErrClosed means the Client was closed.
 var ErrClosed = errors.New("bunker: client closed")
 
+// ErrUserMismatch is a signer that signs as another user than the session
+// it was resumed for.
+var ErrUserMismatch = errors.New("bunker: the signer signs as another user than the session")
+
 // ClientOptions configure Dial, Resume and NewPairing.
 type ClientOptions struct {
+	// Key is the app's own key for the conversation, as a key object: a
+	// keys.Secret held as bytes, or a key in the caller's keyring. It
+	// encrypts, decrypts and signs every request, and answers the relays'
+	// NIP-42 AUTH on a pool of the client's own. Session then carries no
+	// ClientKey, and Resume needs the same Key again. Set Key or ClientKey,
+	// not both.
+	Key nip46.Key
 	// ClientKey is the app's own key for the conversation, hex or nsec.
-	// Empty generates a fresh one; Client.Session keeps it for Resume.
+	// Empty (and no Key) generates a fresh one; Client.Session keeps it for
+	// Resume.
 	ClientKey string
+	// Pool, when set, carries the conversation over the caller's relay
+	// pool (its TLS, dialer, AUTH signer and health) instead of
+	// connections of the client's own; Close leaves it open.
+	Pool *relayclient.SharedPool
 	// Perms is the permission list to ask for, e.g. "sign_event:1,nip44_encrypt".
 	Perms string
 	// Metadata describes the app to the signer.
@@ -37,13 +59,54 @@ type ClientOptions struct {
 	Encryption string
 	// OnAuthURL is called when the signer asks the user to open a URL
 	// before it answers (NIP-46 auth challenge). The call keeps waiting.
+	// OnAuthChallenge also says which request it is for.
 	OnAuthURL func(url string)
+	// OnAuthChallenge is called for an auth challenge to a request in
+	// flight, with its id and method; WithAuthHandler sets a handler for
+	// one call's challenges instead. The URL is as the signer sent it:
+	// check it with nip46.ParseAuthURL before showing it.
+	OnAuthChallenge func(AuthChallenge)
 	// Logf receives relay connection messages.
 	Logf func(format string, args ...any)
+	// MaxMessageBytes is the largest message read from a relay on the
+	// client's own pool; zero is relayclient.DefaultMaxMessageBytes. A
+	// caller's Pool keeps its own.
+	MaxMessageBytes int64
+	// Dial, if set, is how the client's own pool dials its relays:
+	// handshake headers, a custom dialer, or a Control that approves each
+	// resolved address (relayclient.DialOptions). A caller's Pool keeps
+	// its own.
+	Dial *relayclient.DialOptions
+}
+
+// AuthChallenge is a signer asking the user to open URL before it answers
+// the request RequestID, a call of Method. The call keeps waiting for the
+// real answer, which comes under the same id.
+type AuthChallenge struct {
+	RequestID string
+	Method    string
+	URL       string
+}
+
+type authHandlerKey struct{}
+
+// WithAuthHandler returns a context whose calls report their auth
+// challenges to f, in place of ClientOptions.OnAuthChallenge: a caller
+// waiting on one request learns of that request's approval URL only.
+func WithAuthHandler(ctx context.Context, f func(AuthChallenge)) context.Context {
+	return context.WithValue(ctx, authHandlerKey{}, f)
+}
+
+// pendingCall is a request in flight.
+type pendingCall struct {
+	method string
+	answer chan *nip46.ResponseEvent
+	onAuth func(AuthChallenge) // nil: ClientOptions.OnAuthChallenge
 }
 
 // Session is what Resume needs to reconnect to a paired signer without a
-// new pairing secret. ClientKey is a private key: store it as one.
+// new pairing secret. ClientKey is a private key: store it as one. It is
+// empty when the client key was given as ClientOptions.Key.
 type Session struct {
 	SignerPubKey string   `json:"signer_pubkey"`
 	UserPubKey   string   `json:"user_pubkey"`
@@ -56,18 +119,26 @@ type Session struct {
 // response wins.
 type Client struct {
 	opts       ClientOptions
-	clientPriv string
+	key        nip46.Key
+	clientPriv string // the hex form, only when the key was given or generated as one
 	clientPub  string
 	relays     []string
-	pool       *relayclient.Pool
+	pool       *relayclient.SharedPool
+	ownPool    bool
+	sub        *relayclient.Subscription
+	life       context.Context
 	stop       context.CancelFunc
 	done       chan struct{}
 
 	mu        sync.Mutex
 	signerPub string
 	userPub   string
-	pending   map[string]chan *nip46.ResponseEvent
+	pending   map[string]*pendingCall
 	closed    bool
+	// unverified: userPub comes from a saved session (ResumeOffline) and
+	// the signer has not confirmed it yet.
+	unverified bool
+	verifyMu   sync.Mutex // one Verify at a time
 
 	// nostrconnect:// pairing state
 	pairSecret string
@@ -81,17 +152,31 @@ func newClient(signerPub string, relays []string, opts ClientOptions) (*Client, 
 	if opts.Encryption != nip46.EncryptionNIP04 && opts.Encryption != nip46.EncryptionNIP44V2 {
 		return nil, fmt.Errorf("%w: %q", nip46.ErrUnsupportedEncryption, opts.Encryption)
 	}
-	clientKey := opts.ClientKey
-	if clientKey == "" {
-		k, err := btcec.NewPrivateKey()
-		if err != nil {
-			return nil, fmt.Errorf("bunker: generate client key: %w", err)
+	var key nip46.Key
+	var clientPriv string
+	switch {
+	case opts.Key != nil && opts.ClientKey != "":
+		return nil, errors.New("bunker: set ClientOptions.Key or ClientKey, not both")
+	case opts.Key != nil:
+		if err := utils.Validate32Key(opts.Key.PubKey()); err != nil {
+			return nil, fmt.Errorf("bunker: invalid Key pubkey: %w", err)
 		}
-		clientKey = hex.EncodeToString(k.Serialize())
-	}
-	lk, err := nip46.NewLocalKey(clientKey)
-	if err != nil {
-		return nil, fmt.Errorf("bunker: invalid ClientKey: %w", err)
+		key = opts.Key
+	default:
+		clientKey := opts.ClientKey
+		if clientKey == "" {
+			k, err := btcec.NewPrivateKey()
+			if err != nil {
+				return nil, fmt.Errorf("bunker: generate client key: %w", err)
+			}
+			clientKey = hex.EncodeToString(k.Serialize())
+			k.Zero()
+		}
+		lk, err := nip46.NewLocalKey(clientKey)
+		if err != nil {
+			return nil, fmt.Errorf("bunker: invalid ClientKey: %w", err)
+		}
+		key, clientPriv = lk, lk.PrivKeyHex()
 	}
 	var norm []string
 	for _, r := range relays {
@@ -106,33 +191,61 @@ func newClient(signerPub string, relays []string, opts ClientOptions) (*Client, 
 	}
 	c := &Client{
 		opts:       opts,
-		clientPriv: lk.PrivKeyHex(),
-		clientPub:  lk.PubKey(),
+		key:        key,
+		clientPriv: clientPriv,
+		clientPub:  strings.ToLower(key.PubKey()),
 		relays:     norm,
 		signerPub:  signerPub,
-		pending:    map[string]chan *nip46.ResponseEvent{},
+		pending:    map[string]*pendingCall{},
 		done:       make(chan struct{}),
+		pool:       opts.Pool,
 	}
-	filter := nip01.NewSubscriptionFilterGroup(&nip01.SubscriptionFilter{
-		Kinds: []int{nip46.KindRequest},
-		Tags:  map[string][]string{"p": {c.clientPub}},
-	})
-	c.pool, _ = relayclient.NewPool(relayclient.PoolConfig{Filter: filter, OnEvent: c.onEvent, Signer: relayclient.KeySigner(c.clientPriv), Logf: opts.Logf})
+	if c.pool == nil {
+		logf := opts.Logf
+		if logf == nil {
+			logf = func(string, ...any) {}
+		}
+		c.pool = relayclient.NewSharedPool(relayclient.SharedPoolConfig{
+			Auth: key, AuthOnChallenge: true, Logf: logf,
+			Connection: &relayclient.ConnectionConfig{MaxMessageBytes: opts.MaxMessageBytes, Dial: opts.Dial},
+		})
+		c.ownPool = true
+	}
 	return c, nil
 }
 
-// start serves the relays until Close.
-func (c *Client) start() {
-	life, stop := context.WithCancel(context.Background())
-	c.stop = stop
-	for _, r := range c.relays {
-		_ = c.pool.Add(life, r)
-	}
-	go func() {
-		c.pool.Wait()
+// start subscribes to the signer's answers until Close.
+func (c *Client) start() error {
+	c.life, c.stop = context.WithCancel(context.Background())
+	sub, err := c.pool.Subscribe(c.life, relayclient.SubscribeRequest{
+		Relays: c.relays,
+		Filters: []nip01.SubscriptionFilter{{
+			Kinds: []int{nip46.KindRequest},
+			Tags:  map[string][]string{"p": {c.clientPub}},
+			Since: uint64(time.Now().Add(-requestLookback).Unix()),
+		}},
+	})
+	if err != nil {
+		c.stop()
+		if c.ownPool {
+			c.pool.Close()
+		}
 		close(c.done)
+		return fmt.Errorf("%w: %v", ErrNoRelay, err)
+	}
+	c.sub = sub
+	go func() {
+		defer close(c.done)
+		for re := range sub.Events() {
+			c.onEvent(re.Event)
+		}
 	}()
+	return nil
 }
+
+// requestLookback is how far back the answer subscription starts: answers
+// are ephemeral, so only clock skew between the signer and here matters.
+const requestLookback = 5 * time.Minute
 
 // Dial pairs with the signer a bunker:// URI names: it connects, sends
 // connect with the URI's secret, and fetches the user pubkey. ctx bounds
@@ -146,10 +259,8 @@ func Dial(ctx context.Context, uri string, opts ClientOptions) (*Client, error) 
 	if err != nil {
 		return nil, err
 	}
-	c.start()
-	if err := c.pool.WaitAny(ctx); err != nil {
-		_ = c.Close()
-		return nil, fmt.Errorf("%w: %v", ErrNoRelay, err)
+	if err := c.start(); err != nil {
+		return nil, err
 	}
 	params := []string{u.SignerPubKey, u.Secret, opts.Perms}
 	if opts.Metadata != nil {
@@ -184,15 +295,17 @@ func Resume(ctx context.Context, s Session, opts ClientOptions) (*Client, error)
 	if err != nil {
 		return nil, fmt.Errorf("bunker: invalid session signer: %w", err)
 	}
-	opts.ClientKey = s.ClientKey
+	if opts.Key == nil {
+		opts.ClientKey = s.ClientKey
+	} else if s.ClientKey != "" {
+		return nil, errors.New("bunker: the session has a ClientKey and ClientOptions a Key")
+	}
 	c, err := newClient(signer, s.Relays, opts)
 	if err != nil {
 		return nil, err
 	}
-	c.start()
-	if err := c.pool.WaitAny(ctx); err != nil {
-		_ = c.Close()
-		return nil, fmt.Errorf("%w: %v", ErrNoRelay, err)
+	if err := c.start(); err != nil {
+		return nil, err
 	}
 	if err := c.fetchUserPub(ctx); err != nil {
 		_ = c.Close()
@@ -200,9 +313,80 @@ func Resume(ctx context.Context, s Session, opts ClientOptions) (*Client, error)
 	}
 	if s.UserPubKey != "" && !strings.EqualFold(s.UserPubKey, c.userPub) {
 		_ = c.Close()
-		return nil, fmt.Errorf("bunker: signer now signs as %s, session says %s", c.userPub, s.UserPubKey)
+		return nil, fmt.Errorf("%w: it signs as %s, the session says %s", ErrUserMismatch, c.userPub, s.UserPubKey)
 	}
 	return c, nil
+}
+
+// ResumeOffline is Resume without asking the signer anything: it starts
+// listening on the session's relays and returns at once, so an app starts
+// while the signer or its relays are down. The session's UserPubKey, which
+// must be set, is PubKey until the signer confirms it: the first call that
+// uses the user's key (anything but ping, logout, get_public_key,
+// get_relays and switch_relays) asks get_public_key first and fails with
+// ErrUserMismatch for another user. Verify confirms it at once.
+func ResumeOffline(s Session, opts ClientOptions) (*Client, error) {
+	signer, err := nip46.ParsePubKey(s.SignerPubKey)
+	if err != nil {
+		return nil, fmt.Errorf("bunker: invalid session signer: %w", err)
+	}
+	user, err := nip46.ParsePubKey(s.UserPubKey)
+	if err != nil {
+		return nil, fmt.Errorf("bunker: invalid session user: %w", err)
+	}
+	if opts.Key == nil {
+		opts.ClientKey = s.ClientKey
+	} else if s.ClientKey != "" {
+		return nil, errors.New("bunker: the session has a ClientKey and ClientOptions a Key")
+	}
+	c, err := newClient(signer, s.Relays, opts)
+	if err != nil {
+		return nil, err
+	}
+	c.userPub, c.unverified = user, true
+	if err := c.start(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// Verify asks the signer which user it signs as (get_public_key) and
+// checks it is PubKey, ErrUserMismatch otherwise. A client from Dial,
+// Resume or a pairing is verified already; one from ResumeOffline verifies
+// on its first call that needs it, or here.
+func (c *Client) Verify(ctx context.Context) error {
+	c.verifyMu.Lock()
+	defer c.verifyMu.Unlock()
+	return c.verify(ctx)
+}
+
+func (c *Client) verify(ctx context.Context) error {
+	res, err := c.Call(ctx, nip46.MethodGetPublicKey)
+	if err != nil {
+		return err
+	}
+	pub, err := nip46.ParsePubKey(res)
+	if err != nil {
+		return fmt.Errorf("bunker: signer sent an invalid pubkey: %w", err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.userPub != "" && c.userPub != pub {
+		return fmt.Errorf("%w: it signs as %s, the session says %s", ErrUserMismatch, pub, c.userPub)
+	}
+	c.userPub, c.unverified = pub, false
+	return nil
+}
+
+// needsUser reports a method whose answer depends on the user's key, which
+// an unverified client confirms first.
+func needsUser(method string) bool {
+	switch method {
+	case nip46.MethodPing, nip46.MethodLogout, nip46.MethodGetPublicKey, nip46.MethodGetRelays,
+		nip46.MethodSwitchRelays, nip46.MethodConnect:
+		return false
+	}
+	return true
 }
 
 func (c *Client) fetchUserPub(ctx context.Context) error {
@@ -258,9 +442,28 @@ func NewPairing(relays []string, opts ClientOptions) (*Pairing, error) {
 		}
 	}
 	uri := (&url.URL{Scheme: "nostrconnect", Host: c.clientPub, RawQuery: q.Encode()}).String()
-	c.start()
+	if err := c.start(); err != nil {
+		return nil, err
+	}
+	// The signer's answer is ephemeral: show the URI once the relays
+	// registered the subscription that catches it, or after pairingReadyWait.
+	t := time.NewTimer(pairingReadyWait)
+	defer t.Stop()
+	select {
+	case <-c.sub.Ready():
+	case <-t.C:
+	}
 	return &Pairing{c: c, uri: uri}, nil
 }
+
+// pairingReadyWait bounds how long NewPairing waits for its relays to
+// register the answer subscription.
+const pairingReadyWait = 5 * time.Second
+
+// Ready is closed once the pairing's relays registered the subscription
+// that catches the signer's answer (or are down): NewPairing waits for it
+// up to 5s, and the URI is best shown after it.
+func (p *Pairing) Ready() <-chan struct{} { return p.c.sub.Ready() }
 
 // URI is the nostrconnect:// string to show.
 func (p *Pairing) URI() string { return p.uri }
@@ -287,14 +490,19 @@ func (p *Pairing) Wait(ctx context.Context) (*Client, error) {
 func (p *Pairing) Close() error { return p.c.Close() }
 
 // onEvent routes one response to its waiting call.
-func (c *Client) onEvent(_ *relayclient.Connection, ev *nip01.Event) {
-	if err := ev.Verify(); err != nil {
+func (c *Client) onEvent(ev *nip01.Event) {
+	// A caller's pool may admit unsigned events of its own: check here too.
+	// A kind 24133 answer has no proof-of-work meaning, so a nonce tag on
+	// it is not checked.
+	if err := ev.Verify(nip01.WithoutPowCheck()); err != nil {
 		return
 	}
+	ctx, cancel := context.WithTimeout(c.life, decryptTimeout)
+	defer cancel()
 	scheme := nip46.TaggedEncryption(ev)
-	resp, err := nip46.ParseResponseEventAs(ev, c.clientPriv, scheme)
+	resp, err := nip46.ParseResponseEventWith(ctx, c.key, ev, scheme)
 	if err != nil {
-		if resp, err = nip46.ParseResponseEventAs(ev, c.clientPriv, nip46.OtherEncryption(scheme)); err != nil {
+		if resp, err = nip46.ParseResponseEventWith(ctx, c.key, ev, nip46.OtherEncryption(scheme)); err != nil {
 			return
 		}
 	}
@@ -313,18 +521,27 @@ func (c *Client) onEvent(_ *relayclient.Connection, ev *nip01.Event) {
 		c.mu.Unlock()
 		return
 	}
-	ch := c.pending[resp.RequestID]
+	p := c.pending[resp.RequestID]
 	c.mu.Unlock()
 
-	if resp.Result == "auth_url" && resp.Error != "" {
+	if u, ok := resp.AuthURL(); ok {
 		if c.opts.OnAuthURL != nil {
-			c.opts.OnAuthURL(resp.Error)
+			c.opts.OnAuthURL(u)
+		}
+		if p != nil {
+			onAuth := p.onAuth
+			if onAuth == nil {
+				onAuth = c.opts.OnAuthChallenge
+			}
+			if onAuth != nil {
+				onAuth(AuthChallenge{RequestID: resp.RequestID, Method: p.method, URL: u})
+			}
 		}
 		return
 	}
-	if ch != nil {
+	if p != nil {
 		select {
-		case ch <- resp:
+		case p.answer <- resp:
 		default:
 		}
 	}
@@ -338,22 +555,35 @@ func (c *Client) Call(ctx context.Context, method string, params ...string) (str
 		c.mu.Unlock()
 		return "", ErrClosed
 	}
-	signer := c.signerPub
+	signer, unverified := c.signerPub, c.unverified
 	c.mu.Unlock()
 	if signer == "" {
 		return "", errors.New("bunker: not paired yet")
 	}
+	if unverified && needsUser(method) {
+		if err := c.verifyOnce(ctx); err != nil {
+			return "", err
+		}
+	}
 
-	ev, id, err := nip46.NewRequestEvent(c.clientPriv, signer, method, params, c.opts.Encryption)
+	// Answers are ephemeral: one a relay gets before it registered the
+	// answer subscription is lost, so nothing goes out before it is Ready.
+	select {
+	case <-c.sub.Ready():
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-c.done:
+		return "", ErrClosed
+	}
+
+	ev, id, err := nip46.NewRequestEventWith(ctx, c.key, signer, method, params, c.opts.Encryption)
 	if err != nil {
 		return "", err
 	}
-	if err := ev.Sign(c.clientPriv); err != nil {
-		return "", err
-	}
 	ch := make(chan *nip46.ResponseEvent, 1)
+	onAuth, _ := ctx.Value(authHandlerKey{}).(func(AuthChallenge))
 	c.mu.Lock()
-	c.pending[id] = ch
+	c.pending[id] = &pendingCall{method: method, answer: ch, onAuth: onAuth}
 	c.mu.Unlock()
 	defer func() {
 		c.mu.Lock()
@@ -361,16 +591,22 @@ func (c *Client) Call(ctx context.Context, method string, params ...string) (str
 		c.mu.Unlock()
 	}()
 
-	if c.pool.Broadcast(ev) == 0 {
-		if err := c.pool.WaitAny(ctx); err != nil {
-			return "", fmt.Errorf("%w: %v", ErrNoRelay, err)
+	// The answer may come before every relay has answered the publication.
+	unsent := make(chan error, 1)
+	go func() {
+		var why []string
+		for _, r := range c.pool.Publish(ctx, c.relays, ev) {
+			if r.Outcome.Stored() {
+				return
+			}
+			why = append(why, r.Relay+": "+r.Reason)
 		}
-		if c.pool.Broadcast(ev) == 0 {
-			return "", ErrNoRelay
-		}
-	}
+		unsent <- fmt.Errorf("%w: %s", ErrNoRelay, strings.Join(why, "; "))
+	}()
 
 	select {
+	case err := <-unsent:
+		return "", err
 	case resp := <-ch:
 		if resp.Error != "" {
 			return "", nip46.ParseError(resp.Error)
@@ -381,6 +617,19 @@ func (c *Client) Call(ctx context.Context, method string, params ...string) (str
 	case <-c.done:
 		return "", ErrClosed
 	}
+}
+
+// verifyOnce runs Verify unless a concurrent call already did.
+func (c *Client) verifyOnce(ctx context.Context) error {
+	c.verifyMu.Lock()
+	defer c.verifyMu.Unlock()
+	c.mu.Lock()
+	unverified := c.unverified
+	c.mu.Unlock()
+	if !unverified {
+		return nil
+	}
+	return c.verify(ctx)
 }
 
 // PubKey is the user pubkey the signer signs as.
@@ -404,8 +653,25 @@ func (c *Client) Session() Session {
 	return Session{SignerPubKey: c.signerPub, UserPubKey: c.userPub, Relays: append([]string(nil), c.relays...), ClientKey: c.clientPriv}
 }
 
-// RelayStatuses reports each relay's connection state.
-func (c *Client) RelayStatuses() []RelayStatus { return c.pool.Statuses() }
+// RelayStatuses reports each of the client's relays' connection state, in
+// the order of its relays.
+func (c *Client) RelayStatuses() []RelayStatus {
+	health := map[string]relayclient.RelayHealth{}
+	for _, h := range c.pool.Health() {
+		health[h.URL] = h
+	}
+	out := make([]RelayStatus, 0, len(c.relays))
+	for _, r := range c.relays {
+		st := RelayStatus{URL: r, Connecting: true}
+		if n, err := utils.NormalizeRelayURL(r); err == nil {
+			if h, ok := health[n]; ok {
+				st.Connected, st.Connecting = h.Connected, !h.Connected && h.Since.IsZero()
+			}
+		}
+		out = append(out, st)
+	}
+	return out
+}
 
 // Ping checks the signer answers.
 func (c *Client) Ping(ctx context.Context) error {
@@ -440,7 +706,9 @@ func (c *Client) Sign(ctx context.Context, ev *nip01.Event) error {
 	if err := json.Unmarshal([]byte(result), &signed); err != nil {
 		return fmt.Errorf("bunker: malformed signed event: %w", err)
 	}
-	if err := signed.Verify(); err != nil {
+	// The signature is checked, not a nonce tag's target: proof of work is
+	// the caller's to mine and check, not the signer's.
+	if err := signed.Verify(nip01.WithoutPowCheck()); err != nil {
 		return fmt.Errorf("bunker: signer returned an invalid event: %w", err)
 	}
 	if signed.Kind != draft.Kind || signed.Content != draft.Content || signed.CreatedAt != draft.CreatedAt ||
@@ -492,9 +760,13 @@ func (c *Client) Close() error {
 	}
 	c.closed = true
 	c.mu.Unlock()
-	if c.stop != nil {
+	if c.sub != nil {
 		c.stop()
+		c.sub.Close()
 		<-c.done
+	}
+	if c.ownPool {
+		c.pool.Close()
 	}
 	return nil
 }

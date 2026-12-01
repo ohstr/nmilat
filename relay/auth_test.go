@@ -82,6 +82,64 @@ func TestProcessAuth_RejectsRelayTagForAnotherRelay(t *testing.T) {
 	}
 }
 
+// authOutcome runs one signed AUTH naming tagURL against a session whose
+// configured URL is relayURL, and reports whether it was accepted.
+func authOutcome(t *testing.T, relayURL, tagURL string) (accepted bool, message string) {
+	t.Helper()
+	sess := newAuthTestSession(t, relayURL, "chal-n")
+	ev := nip42.NewAuthEvent("chal-n", tagURL)
+	if err := ev.Sign(authTestPrivKey); err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	if err := sess.processAuth(context.Background(), &wire.AuthPacket{Event: ev}); err != nil {
+		t.Fatalf("processAuth: %v", err)
+	}
+	ok, isOk := (<-sess.incoming).(*wire.OkSubscriptionResponse)
+	if !isOk {
+		t.Fatal("reply is not an OK")
+	}
+	if ok.Accepted != (sess.AuthedPubkey() == authTestPubKey) {
+		t.Fatalf("Accepted = %v but AuthedPubkey() = %q", ok.Accepted, sess.AuthedPubkey())
+	}
+	return ok.Accepted, ok.Message
+}
+
+// NIP-42 allows the relay tag to be compared after URL normalization: a
+// client naming the configured relay in a different but equivalent
+// spelling authenticates.
+func TestProcessAuth_AcceptsNormalizedRelayTag(t *testing.T) {
+	for _, tc := range []struct{ relayURL, tag string }{
+		{"wss://relay.example", "wss://relay.example/"},
+		{"wss://relay.example/", "wss://Relay.Example:443"},
+		{"ws://relay.example", "wss://relay.example"}, // TLS-terminating proxy
+		{"ws://localhost:7777/", "ws://LOCALHOST:7777"},
+	} {
+		if accepted, msg := authOutcome(t, tc.relayURL, tc.tag); !accepted {
+			t.Errorf("relay %q, tag %q: refused (%s), want accepted", tc.relayURL, tc.tag, msg)
+		}
+	}
+}
+
+func TestProcessAuth_RejectsOtherHostPathOrEmptyURL(t *testing.T) {
+	for _, tc := range []struct{ relayURL, tag string }{
+		{"wss://relay.example", "wss://relay.example.attacker.example"},
+		{"wss://relay.example/nostr", "wss://relay.example/other"},
+		{"wss://relay.example", "ws://relay.example"}, // downgrade: plaintext tag on a TLS relay
+		{"ws://relay.example:7777", "wss://relay.example"},
+		{"", "wss://relay.example"},
+		{"", ""},
+	} {
+		accepted, msg := authOutcome(t, tc.relayURL, tc.tag)
+		if accepted {
+			t.Errorf("relay %q, tag %q: accepted, want refused", tc.relayURL, tc.tag)
+			continue
+		}
+		if !strings.Contains(msg, nip42.ErrRelayTagMismatch.Error()) {
+			t.Errorf("relay %q, tag %q: message %q, want it to name %q", tc.relayURL, tc.tag, msg, nip42.ErrRelayTagMismatch)
+		}
+	}
+}
+
 func TestProcessAuth_NoChallengeSent(t *testing.T) {
 	sess := newAuthTestSession(t, "wss://relay.example", "")
 

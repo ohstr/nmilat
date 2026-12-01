@@ -7,10 +7,16 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"net/url"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,11 +37,33 @@ const (
 	wsDataWriteTimeout = 60 * time.Second
 
 	incomingEventBufferSize = 10240
+
+	// DefaultMaxMessageBytes is the largest message a connection reads
+	// from a relay unless ConnectionConfig.MaxMessageBytes says otherwise.
+	// It has to fit what a relay serves, not only what it accepts: this
+	// repository's relay accepts messages of up to 1,101,005 bytes (1 MiB
+	// and 5%), and serves them back inside an EVENT envelope, re-encoded.
+	// 2 MiB leaves room for both, so an event that relay holds is never
+	// lost, and it is far above the 128-512 KiB that relays commonly
+	// advertise as max_message_length. It still bounds what one hostile
+	// relay can make the process hold per connection.
+	DefaultMaxMessageBytes = 2 << 20
+
+	// relayEnvelopeBytes is added to a relay's own max_message_length
+	// when that bounds the read limit: the relay serves an accepted event
+	// inside ["EVENT","<subscription id>",...], which a client's message
+	// did not carry. A NIP-01 subscription id is at most 64 characters.
+	relayEnvelopeBytes = 1024
 )
 
 var (
 	wsBufferPool        = new(sync.Pool)
 	ErrConnectionClosed = errors.New("connection closed")
+
+	// ErrMessageTooLarge ends a connection whose relay sent a message over
+	// its read limit (ConnectionConfig.MaxMessageBytes), counted after
+	// decompression when compression is on.
+	ErrMessageTooLarge = errors.New("client: relay message over the read limit")
 )
 
 type ConnectionError struct {
@@ -77,7 +105,92 @@ type ConnectionConfig struct {
 	// elsewhere, such as behind a NIP-46 remote signer. Signing gets
 	// authSignTimeout.
 	Signer Signer
+
+	// TLSClientConfig configures a wss:// connection: the roots a relay's
+	// certificate is checked against, a client certificate. Nil uses the
+	// system roots. It is not modified.
+	TLSClientConfig *tls.Config
+
+	// Dial, if set, adds handshake headers and a custom dialer. It is a
+	// pointer so that ConnectionConfig stays comparable with ==.
+	Dial *DialOptions
+
+	// MaxMessageBytes is the largest message read from the relay; zero or
+	// less is DefaultMaxMessageBytes. A larger message ends the connection
+	// with ErrMessageTooLarge (and a 1009 close frame), as any other read
+	// failure does, so a pool reconnects after its backoff.
+	MaxMessageBytes int64
+
+	// RelayMaxMessageLength is the relay's NIP-11 limitation
+	// max_message_length, when the caller knows it; zero is unknown. The
+	// read limit is then the smaller of MaxMessageBytes and that length
+	// plus room for the EVENT envelope.
+	RelayMaxMessageLength int64
+
+	// EnableCompression offers permessage-deflate (RFC 7692). It is off by
+	// default: a compressed message costs the relay little to send and
+	// the client much to inflate. When on, MaxMessageBytes bounds the
+	// inflated message as well as the compressed frames, so a deflate bomb
+	// ends the connection like any oversized message.
+	EnableCompression bool
 }
+
+// ReadLimit is the largest message a connection made with cfg reads: see
+// MaxMessageBytes and RelayMaxMessageLength.
+func (cfg *ConnectionConfig) ReadLimit() int64 {
+	limit := int64(DefaultMaxMessageBytes)
+	if cfg != nil && cfg.MaxMessageBytes > 0 {
+		limit = cfg.MaxMessageBytes
+	}
+	if cfg != nil && cfg.RelayMaxMessageLength > 0 && cfg.RelayMaxMessageLength < limit-relayEnvelopeBytes {
+		limit = cfg.RelayMaxMessageLength + relayEnvelopeBytes
+	}
+	return limit
+}
+
+// DialOptions are the less common parts of dialing a relay.
+type DialOptions struct {
+	// Header is sent with the WebSocket handshake (an Origin, a
+	// User-Agent, an Authorization for a gated relay).
+	Header http.Header
+
+	// NetDialContext, if set, opens the TCP connection in place of the
+	// default dialer: a proxy, Tor, or a test's in-memory listener.
+	NetDialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+
+	// Control, if set, approves each address the default dialer is about
+	// to connect to, after name resolution: address is "ip:port", so a
+	// public name that resolves to an internal address can be refused. An
+	// error stops that attempt (net.Dialer.Control). It needs the default
+	// dialer: setting it with NetDialContext fails the connection
+	// (ErrDialControlWithDialer), since a custom dialer checks what it
+	// connects to itself.
+	Control func(network, address string, c syscall.RawConn) error
+}
+
+// withControl returns a copy of o (nil is none) whose Control also runs
+// control, after o's own.
+func withControl(o *DialOptions, control func(network, address string, c syscall.RawConn) error) *DialOptions {
+	var cp DialOptions
+	if o != nil {
+		cp = *o
+	}
+	if prev := cp.Control; prev != nil {
+		cp.Control = func(network, address string, c syscall.RawConn) error {
+			if err := prev(network, address, c); err != nil {
+				return err
+			}
+			return control(network, address, c)
+		}
+	} else {
+		cp.Control = control
+	}
+	return &cp
+}
+
+// ErrDialControlWithDialer fails a connection whose DialOptions set both
+// Control and NetDialContext.
+var ErrDialControlWithDialer = errors.New("client: DialOptions.Control needs the default dialer, not NetDialContext")
 
 // AuthState reports the outcome of this connection's NIP-42 handshake, as
 // last observed by Connection.AuthState(). It only ever advances forward
@@ -123,8 +236,9 @@ type Connection struct {
 	closeCh chan interface{}
 	closer  sync.Once
 
-	conn    *websocket.Conn
-	writeMu sync.Mutex
+	conn      *websocket.Conn
+	writeMu   sync.Mutex
+	readLimit int64
 
 	config *ConnectionConfig
 
@@ -181,6 +295,7 @@ func NewConnection(ctx context.Context, relayURL *url.URL, cfg *ConnectionConfig
 		subs:        make(map[string]*subDispatch),
 		authSettled: make(chan struct{}),
 		challenged:  make(chan struct{}),
+		readLimit:   cfg.ReadLimit(),
 	}
 
 	d := websocket.Dialer{
@@ -188,18 +303,35 @@ func NewConnection(ctx context.Context, relayURL *url.URL, cfg *ConnectionConfig
 		WriteBufferSize:   wsWriteBuffer,
 		WriteBufferPool:   wsBufferPool,
 		HandshakeTimeout:  cfg.HandshakeTimeout,
-		EnableCompression: true,
+		EnableCompression: cfg.EnableCompression,
+		TLSClientConfig:   cfg.TLSClientConfig,
+	}
+	var header http.Header
+	if cfg.Dial != nil {
+		switch {
+		case cfg.Dial.Control != nil && cfg.Dial.NetDialContext != nil:
+			return nil, NewConnectionError(relayURL, "failed to connect", ErrDialControlWithDialer)
+		case cfg.Dial.Control != nil:
+			nd := &net.Dialer{Control: cfg.Dial.Control}
+			d.NetDialContext = nd.DialContext
+		default:
+			d.NetDialContext = cfg.Dial.NetDialContext
+		}
+		header = cfg.Dial.Header
 	}
 
 	// DialContext, not Dial: the caller's deadline/cancel must bound the
 	// handshake too, or a relay that accepts and then stays silent holds
 	// the caller for the full HandshakeTimeout regardless.
 	var err error
-	c.conn, _, err = d.DialContext(ctx, relayURL.String(), nil)
+	c.conn, _, err = d.DialContext(ctx, relayURL.String(), header)
 	if err != nil {
 		return nil, NewConnectionError(relayURL, "failed to connect", err)
 	}
 
+	// The frames' own bound. With compression on, readMessage bounds the
+	// inflated message too.
+	c.conn.SetReadLimit(c.readLimit)
 	_ = c.conn.SetReadDeadline(time.Now().Add(cfg.PongTimeout))
 	c.conn.SetPongHandler(func(string) error {
 		_ = c.conn.SetReadDeadline(time.Now().Add(cfg.PongTimeout))
@@ -216,6 +348,9 @@ func (c *Connection) handle(parent context.Context) {
 
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	// The read loop ends only on a dead connection, once it has reported
+	// why.
+	defer c.Close()
 
 	go func() {
 		defer c.Close()
@@ -228,6 +363,16 @@ func (c *Connection) handle(parent context.Context) {
 
 				if err := c.conn.WriteJSON(p); err != nil {
 					c.writeMu.Unlock()
+					if errors.Is(err, websocket.ErrCloseSent) {
+						// The read side sent the close (a message over
+						// the limit, the relay's own close): it reports
+						// why and closes the connection.
+						select {
+						case <-c.closeCh:
+						case <-ctx.Done():
+						}
+						return
+					}
 					select {
 					case c.errors <- fmt.Errorf("write: %w", err):
 					case <-c.closeCh:
@@ -248,9 +393,16 @@ func (c *Connection) handle(parent context.Context) {
 
 	for {
 		var p wire.ClientPayload
-		if err := c.conn.ReadJSON(&p); err != nil {
+		if err := c.readMessage(&p); err != nil {
 			isPacketErr := wire.IsPacketError(err)
 			switch {
+			case errors.Is(err, ErrMessageTooLarge):
+				select {
+				case c.errors <- fmt.Errorf("read: %w (%d bytes)", err, c.readLimit):
+				case <-c.closeCh:
+				case <-ctx.Done():
+				}
+				return
 			case isPacketErr:
 				select {
 				case c.errors <- err:
@@ -289,6 +441,65 @@ func (c *Connection) handle(parent context.Context) {
 
 }
 
+// readMessage decodes the next message into p, as ReadJSON does, reading
+// at most the connection's read limit of it after decompression. Over the
+// limit it returns ErrMessageTooLarge, and the connection is no longer
+// usable.
+func (c *Connection) readMessage(p *wire.ClientPayload) error {
+	_, r, err := c.conn.NextReader()
+	if err != nil {
+		if errors.Is(err, websocket.ErrReadLimit) {
+			return ErrMessageTooLarge
+		}
+		return err
+	}
+	lr := &limitedReader{r: r, left: c.readLimit}
+	err = json.NewDecoder(lr).Decode(p)
+	if lr.over {
+		// Gorilla sends 1009 itself only for its own frame limit.
+		// WriteControl may run alongside the writer.
+		_ = c.conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseMessageTooBig, ""),
+			time.Now().Add(time.Second))
+		return ErrMessageTooLarge
+	}
+	if errors.Is(err, websocket.ErrReadLimit) {
+		return ErrMessageTooLarge
+	}
+	if err == io.EOF {
+		// A message that is empty, or only whitespace, as ReadJSON reports it.
+		err = io.ErrUnexpectedEOF
+	}
+	return err
+}
+
+// limitedReader reads at most left bytes from r and then fails, recording
+// that the message went over.
+type limitedReader struct {
+	r    io.Reader
+	left int64
+	over bool
+}
+
+func (l *limitedReader) Read(b []byte) (int, error) {
+	if l.left <= 0 {
+		// One byte more tells a message of exactly the limit from a longer one.
+		var one [1]byte
+		n, err := l.r.Read(one[:])
+		if n > 0 {
+			l.over = true
+			return 0, ErrMessageTooLarge
+		}
+		return 0, err
+	}
+	if int64(len(b)) > l.left {
+		b = b[:l.left]
+	}
+	n, err := l.r.Read(b)
+	l.left -= int64(n)
+	return n, err
+}
+
 func (c *Connection) pingLoop() {
 
 	ticker := time.NewTicker(c.config.PingInterval)
@@ -303,6 +514,9 @@ func (c *Connection) pingLoop() {
 			_ = c.conn.SetWriteDeadline(time.Now().Add(c.config.WriteTimeout))
 			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
 				c.writeMu.Unlock()
+				if errors.Is(err, websocket.ErrCloseSent) {
+					return // as in handle: the read side reports why
+				}
 				select {
 				case c.errors <- fmt.Errorf("ping: %w", err):
 				case <-c.closeCh:
@@ -322,6 +536,10 @@ func (c *Connection) pingLoop() {
 // control over the subscription ID and access to every message
 // type/subscription on the connection, use SubscribeWithID + Read instead —
 // don't mix the two consumption styles on the same Connection concurrently.
+//
+// done closes together with events, while events may still hold buffered
+// EVENTs: read events until it is closed to get every one, and use done
+// only to learn that the subscription ended.
 func (c *Connection) Subscribe(filter *nip01.SubscriptionFilterGroup) (subID string, events <-chan *wire.EventSubscriptionResponse, done <-chan struct{}) {
 	subID = uuid.NewString()
 	sd := &subDispatch{

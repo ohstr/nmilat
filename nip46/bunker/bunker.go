@@ -37,9 +37,10 @@ import (
 	"time"
 
 	"github.com/ohstr/nmilat/nip01"
-	"github.com/ohstr/nmilat/nip19"
 	"github.com/ohstr/nmilat/nip46"
+	"github.com/ohstr/nmilat/nip46/internal/unchecked"
 	relayclient "github.com/ohstr/nmilat/relay/client"
+	"github.com/ohstr/nmilat/utils"
 )
 
 const (
@@ -62,32 +63,38 @@ type URI struct {
 	Secret string
 }
 
-// ParseURI parses a bunker:// URI. A relay given without a scheme is read
-// as wss://; non-websocket relays are rejected.
+// ErrInvalidURI is wrapped by every ParseURI refusal. Its messages never
+// quote the URI: its secret is a credential.
+var ErrInvalidURI = errors.New("bunker: invalid bunker:// URI")
+
+// ParseURI parses a bunker:// URI: the signer's public key and at least one
+// relay, each a ws:// or wss:// URL with a host. A relay of another scheme,
+// or with none, is refused rather than guessed at.
 func ParseURI(s string) (*URI, error) {
 	u, err := url.Parse(strings.TrimSpace(s))
 	if err != nil {
-		return nil, fmt.Errorf("bunker: invalid URI: %w", err)
+		return nil, fmt.Errorf("%w: not a URI", ErrInvalidURI)
 	}
 	if !strings.EqualFold(u.Scheme, URIScheme) {
-		return nil, fmt.Errorf("bunker: want a %s:// URI, got %q", URIScheme, u.Scheme)
+		return nil, fmt.Errorf("%w: not a %s:// URI", ErrInvalidURI, URIScheme)
 	}
-	if err := nip19.CheckPublicKey(u.Host); err != nil {
-		return nil, fmt.Errorf("bunker: invalid signer pubkey: %w", err)
+	signer := strings.ToLower(u.Host)
+	if !utils.IsValidPublicKey(signer) {
+		return nil, fmt.Errorf("%w: the signer key is not a public key", ErrInvalidURI)
 	}
 	q := u.Query()
 	var relays []string
-	for _, raw := range q["relay"] {
-		r, err := normalizeRelay(raw)
+	for i, raw := range q["relay"] {
+		r, err := parseRelay(raw)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("%w: relay %d: %v", ErrInvalidURI, i+1, err)
 		}
 		relays = append(relays, r)
 	}
 	if len(relays) == 0 {
-		return nil, errors.New("bunker: URI names no usable relay")
+		return nil, fmt.Errorf("%w: no relay", ErrInvalidURI)
 	}
-	return &URI{SignerPubKey: strings.ToLower(u.Host), Relays: relays, Secret: q.Get("secret")}, nil
+	return &URI{SignerPubKey: signer, Relays: relays, Secret: q.Get("secret")}, nil
 }
 
 // String formats u as a bunker:// URI.
@@ -111,24 +118,31 @@ func NewSecret() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// normalizeRelay reads a relay param, defaulting to wss:// and rejecting
-// anything that isn't a websocket URL with a host.
+// normalizeRelay reads a relay an app or a saved session gives, defaulting
+// to wss:// and rejecting anything that isn't a websocket URL with a host.
 func normalizeRelay(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw != "" && !strings.Contains(raw, "://") {
+		raw = "wss://" + raw
+	}
+	return parseRelay(raw)
+}
+
+// parseRelay reads a ws:// or wss:// relay URL with a host. Its errors do
+// not quote raw.
+func parseRelay(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", errors.New("empty relay")
 	}
-	if !strings.Contains(raw, "://") {
-		raw = "wss://" + raw
-	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", err
+		return "", errors.New("not a URL")
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "ws", "wss":
 	default:
-		return "", fmt.Errorf("unsupported relay scheme %q", u.Scheme)
+		return "", errors.New("not a ws:// or wss:// URL")
 	}
 	if u.Host == "" {
 		return "", errors.New("relay has no host")
@@ -176,6 +190,35 @@ type Call struct {
 	// Rule optionally names what decided, for the decision hook. A Policy
 	// may set it.
 	Rule string
+
+	sendAuth func(ctx context.Context, call *Call, authURL string, check bool) error
+}
+
+// SendAuthURL sends the app an auth challenge for this request (NIP-46
+// auth_url): the URL where the user approves it. A Policy calls it, then
+// blocks until the approval comes and returns its decision as usual; the
+// app keeps waiting for that answer under the same id. authURL must be an
+// http(s) URL (nip46.ErrBadAuthURL). It fails with ErrNoRelay when the
+// request did not come from a relay (Server.Handle) or the relay is gone.
+func (c *Call) SendAuthURL(ctx context.Context, authURL string) error {
+	if _, err := nip46.ParseAuthURL(authURL); err != nil {
+		return err
+	}
+	return c.sendAuthURL(ctx, authURL, true)
+}
+
+func (c *Call) sendAuthURL(ctx context.Context, authURL string, check bool) error {
+	if c.sendAuth == nil {
+		return fmt.Errorf("%w: the request did not come from a relay", ErrNoRelay)
+	}
+	return c.sendAuth(ctx, c, authURL, check)
+}
+
+func init() {
+	// bunkertest's misbehaving signer sends what SendAuthURL refuses.
+	unchecked.SendAuthURL = func(ctx context.Context, call any, authURL string) error {
+		return call.(*Call).sendAuthURL(ctx, authURL, false)
+	}
 }
 
 // Encrypts reports a call that lets the app produce ciphertext under the
@@ -208,12 +251,16 @@ func (c *Call) Decrypts() bool {
 // secret (NewBunkerURI); a nostrconnect:// pairing (AcceptNostrconnect) is
 // the operator's own decision and does not.
 //
-// Requests from one client (Call.Client) reach Authorize one at a time, each
-// held until its operation is done, so a policy's per-client state (a quota,
-// a one-time approval) is checked and spent atomically. Requests from
-// different clients run concurrently, so a prompt for one app never blocks
-// another; a policy that shares state across clients, such as one quota for
-// every app, must synchronise it itself.
+// Requests reach Authorize concurrently, also those of one client
+// (Call.Client): NIP-46 requests carry ids and are answered independently, so
+// a sign_event held for approval never blocks the app's pings or other
+// requests, nor another app's. A policy must therefore synchronise its own
+// state, per client as well as shared; one that checks and spends (a quota, a
+// one-time approval) does both under one lock, reserving before it blocks.
+// The exception is a client's session steps, connect and logout: they reach
+// Authorize one at a time per client, each held until its operation is done,
+// though other requests run beside them. Arrival order is never guaranteed:
+// requests over relays may come in any order.
 //
 // A policy that tells encryption from decryption asks Call.Encrypts and
 // Call.Decrypts: nip44_message_keys reports both.

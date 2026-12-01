@@ -3,10 +3,7 @@ package nip98
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -35,7 +32,8 @@ var ErrNoSigner = errors.New("nip98: no signer")
 // be bound too (a server with RequirePayload asks for that), nil for none.
 // Every event also carries a random ["salt", <hex>] tag, so two requests
 // signed in the same second get two ids and a server's replay cache
-// (Options.Seen) refuses only a real replay. It is not named "nonce": NIP-13
+// (Options.Seen) refuses only a real replay; SignEvent builds the event
+// without it, deterministically. It is not named "nonce": NIP-13
 // reads a nonce tag as proof of work, and a remote signer's client that
 // verifies the event it gets back (nipLS.Client) would refuse it.
 func Sign(ctx context.Context, signer EventSigner, url, method string, payload []byte) (string, error) {
@@ -71,8 +69,7 @@ func newEvent(url, method string, payload []byte) (*nip01.Event, error) {
 		{"method", method},
 	}
 	if payload != nil {
-		sum := sha256.Sum256(payload)
-		tags = append(tags, []string{"payload", hex.EncodeToString(sum[:])})
+		tags = append(tags, []string{"payload", PayloadHash(payload)})
 	}
 	tags = append(tags, []string{"salt", hex.EncodeToString(salt)})
 	return &nip01.Event{
@@ -82,10 +79,4 @@ func newEvent(url, method string, payload []byte) (*nip01.Event, error) {
 	}, nil
 }
 
-func encode(ev *nip01.Event) (string, error) {
-	evJSON, err := json.Marshal(ev)
-	if err != nil {
-		return "", fmt.Errorf("nip98: marshal: %w", err)
-	}
-	return "Nostr " + base64.StdEncoding.EncodeToString(evJSON), nil
-}
+func encode(ev *nip01.Event) (string, error) { return AuthHeader(ev) }

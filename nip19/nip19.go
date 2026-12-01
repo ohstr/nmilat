@@ -135,6 +135,7 @@ func DecodePublicKey(npub string) (string, error) {
 }
 
 // DecodePrivateKey decodes an nsec string to its hex-encoded private key.
+// DecodeSecretKey returns it as bytes the caller can zero instead.
 func DecodePrivateKey(nsec string) (string, error) {
 	return decodeSimple("nsec", nsec)
 }
@@ -348,6 +349,8 @@ func DecodeAddr(bech32string string) (*EntityPointer, error) {
 	return pointer, nil
 }
 
+// EncodePrivateKey encodes a hex private key as an nsec. EncodeSecretKey
+// takes it as bytes the caller can zero instead.
 func EncodePrivateKey(privateKeyHex string) (string, error) {
 	b, err := hex.DecodeString(privateKeyHex)
 	if err != nil {

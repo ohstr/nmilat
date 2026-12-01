@@ -54,6 +54,17 @@ func PrepareRumor(ev *nip01.Event, authorPubKey string) error {
 	return nil
 }
 
+// MarshalRumor returns rumor's JSON as a seal carries it: the event
+// without "sig", tags never null. These are the bytes Seal encrypts, so
+// their length is a rumor's size on the wire.
+func MarshalRumor(rumor *nip01.Event) ([]byte, error) {
+	tags := rumor.Tags
+	if tags == nil {
+		tags = [][]string{}
+	}
+	return json.Marshal(rumorJSON{rumor.ID, rumor.PubKey, rumor.CreatedAt, rumor.Kind, tags, rumor.Content})
+}
+
 // rumorJSON is a rumor on the wire: an event without "sig".
 type rumorJSON struct {
 	ID        string     `json:"id"`
@@ -66,14 +77,16 @@ type rumorJSON struct {
 
 // Seal makes rumor a rumor by sender and seals it to recipientPubKey: a
 // kind 13 whose content is the rumor, NIP-44 encrypted, signed by sender.
-func Seal(ctx context.Context, sender Sealer, rumor *nip01.Event, recipientPubKey string) (*nip01.Event, error) {
+// WithNow sets the clock its created_at is randomized back from.
+func Seal(ctx context.Context, sender Sealer, rumor *nip01.Event, recipientPubKey string, opts ...WrapOption) (*nip01.Event, error) {
+	cfg := newWrapConfig(opts)
 	if err := checkPubKey(recipientPubKey); err != nil {
 		return nil, err
 	}
 	if err := PrepareRumor(rumor, sender.PubKey()); err != nil {
 		return nil, err
 	}
-	raw, err := json.Marshal(rumorJSON{rumor.ID, rumor.PubKey, rumor.CreatedAt, rumor.Kind, rumor.Tags, rumor.Content})
+	raw, err := MarshalRumor(rumor)
 	if err != nil {
 		return nil, fmt.Errorf("nip59: marshal rumor: %w", err)
 	}
@@ -84,7 +97,7 @@ func Seal(ctx context.Context, sender Sealer, rumor *nip01.Event, recipientPubKe
 	seal := nip01.NewEvent(KindSeal, content)
 	seal.Tags = [][]string{}
 	seal.PubKey = sender.PubKey()
-	seal.CreatedAt = RandomizedCreatedAt()
+	seal.CreatedAt = cfg.createdAt()
 	if err := sender.Sign(ctx, seal); err != nil {
 		return nil, fmt.Errorf("nip59: sign seal: %w", err)
 	}
@@ -95,7 +108,8 @@ func Seal(ctx context.Context, sender Sealer, rumor *nip01.Event, recipientPubKe
 }
 
 // WrapSeal gift-wraps seal to recipientPubKey under a one-time key.
-// WithWrapExpiration sets a NIP-40 expiration tag on the wrap.
+// WithWrapExpiration sets a NIP-40 expiration tag on the wrap, and WithNow the
+// clock its created_at is randomized back from.
 func WrapSeal(seal *nip01.Event, recipientPubKey string, opts ...WrapOption) (*nip01.Event, error) {
 	if err := checkPubKey(recipientPubKey); err != nil {
 		return nil, err
@@ -112,26 +126,65 @@ func WrapSeal(seal *nip01.Event, recipientPubKey string, opts ...WrapOption) (*n
 	if err != nil {
 		return nil, fmt.Errorf("nip59: ephemeral key: %w", err)
 	}
+	defer ephemeralPriv.Zero()
 	wrapKey, err := nip44.GenerateConversationKey(ephemeralPriv, recipientPub)
 	if err != nil {
 		return nil, fmt.Errorf("nip59: wrap conversation key: %w", err)
 	}
+	defer clear(wrapKey)
 	content, err := nip44.Encrypt(string(sealJSON), wrapKey)
 	if err != nil {
 		return nil, fmt.Errorf("nip59: encrypt wrap: %w", err)
 	}
-	var cfg wrapConfig
-	for _, o := range opts {
-		o(&cfg)
-	}
+	cfg := newWrapConfig(opts)
 	wrap := nip01.NewEvent(KindGiftWrap, content)
 	wrap.Tags = [][]string{{"p", strings.ToLower(recipientPubKey)}}
 	if cfg.expiration > 0 {
 		wrap.Tags = append(wrap.Tags, []string{"expiration", strconv.FormatInt(cfg.expiration, 10)})
 	}
-	wrap.CreatedAt = RandomizedCreatedAt()
-	if err := wrap.Sign(hex.EncodeToString(ephemeralPriv.Serialize())); err != nil {
+	wrap.CreatedAt = cfg.createdAt()
+	if err := wrap.SignWithKey(ephemeralPriv); err != nil {
 		return nil, fmt.Errorf("nip59: sign wrap: %w", err)
+	}
+	return wrap, nil
+}
+
+// WrapSealWith gift-wraps seal to recipientPubKey under wrapKey, a key the
+// caller made for this one wrap and keeps (to sign the wrap's deletion
+// later, as NIP-CP does), as a key object rather than a hex string: wrapKey
+// encrypts the seal to the recipient and signs the wrap. Options are
+// WrapSeal's.
+func WrapSealWith(ctx context.Context, wrapKey Sealer, seal *nip01.Event, recipientPubKey string, opts ...WrapOption) (*nip01.Event, error) {
+	if wrapKey == nil {
+		return nil, errors.New("nip59: no wrap key")
+	}
+	if err := checkPubKey(recipientPubKey); err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(wrapKey.PubKey(), seal.PubKey) {
+		return nil, errors.New("nip59: the wrap key is the seal's author: it would name the sender")
+	}
+	sealJSON, err := json.Marshal(seal)
+	if err != nil {
+		return nil, fmt.Errorf("nip59: marshal seal: %w", err)
+	}
+	content, err := wrapKey.Encrypt(ctx, EncryptionNIP44V2, strings.ToLower(recipientPubKey), string(sealJSON))
+	if err != nil {
+		return nil, fmt.Errorf("nip59: encrypt wrap: %w", err)
+	}
+	cfg := newWrapConfig(opts)
+	wrap := nip01.NewEvent(KindGiftWrap, content)
+	wrap.Tags = [][]string{{"p", strings.ToLower(recipientPubKey)}}
+	if cfg.expiration > 0 {
+		wrap.Tags = append(wrap.Tags, []string{"expiration", strconv.FormatInt(cfg.expiration, 10)})
+	}
+	wrap.PubKey = wrapKey.PubKey()
+	wrap.CreatedAt = cfg.createdAt()
+	if err := wrapKey.Sign(ctx, wrap); err != nil {
+		return nil, fmt.Errorf("nip59: sign wrap: %w", err)
+	}
+	if !strings.EqualFold(wrap.PubKey, wrapKey.PubKey()) {
+		return nil, errors.New("nip59: wrap key signed as another pubkey")
 	}
 	return wrap, nil
 }
@@ -162,25 +215,25 @@ func Unwrap(ctx context.Context, recipient Opener, ev *nip01.Event, opts OpenOpt
 	switch ev.Kind {
 	case KindGiftWrap:
 		if err := ev.Verify(nip01.WithoutPowCheck()); err != nil {
-			return nil, fmt.Errorf("nip59: gift wrap does not verify: %w", err)
+			return nil, fmt.Errorf("%w: does not verify: %w", ErrBadWrap, err)
 		}
 		inner, err := recipient.Decrypt(ctx, EncryptionNIP44V2, ev.PubKey, ev.Content)
 		if err != nil {
-			return nil, fmt.Errorf("nip59: open gift wrap: %w", err)
+			return nil, fmt.Errorf("%w: open: %w", ErrBadWrap, err)
 		}
 		if seal, err = decodeEvent(inner); err != nil {
-			return nil, fmt.Errorf("nip59: gift wrap: %w", err)
+			return nil, fmt.Errorf("%w: %w", ErrBadWrap, err)
 		}
 		if seal.Kind != KindSeal {
-			return nil, fmt.Errorf("nip59: gift wrap holds kind %d, not a seal", seal.Kind)
+			return nil, fmt.Errorf("%w: holds kind %d, not a seal", ErrBadWrap, seal.Kind)
 		}
 		out.Wrap = ev
 	case KindSeal:
 	default:
-		return nil, fmt.Errorf("nip59: kind %d is not a gift wrap (1059) or seal (13)", ev.Kind)
+		return nil, fmt.Errorf("%w: kind %d is not a gift wrap (1059) or seal (13)", ErrNotWrap, ev.Kind)
 	}
 	if err := seal.Verify(nip01.WithoutPowCheck()); err != nil {
-		return nil, fmt.Errorf("nip59: seal does not verify: %w", err)
+		return nil, fmt.Errorf("%w: does not verify: %w", ErrBadSeal, err)
 	}
 	out.Seal = seal
 	if len(opts.From) > 0 && !containsFold(opts.From, seal.PubKey) {
@@ -188,7 +241,7 @@ func Unwrap(ctx context.Context, recipient Opener, ev *nip01.Event, opts OpenOpt
 	}
 	inner, err := recipient.Decrypt(ctx, EncryptionNIP44V2, seal.PubKey, seal.Content)
 	if err != nil {
-		return nil, fmt.Errorf("nip59: open seal: %w", err)
+		return nil, fmt.Errorf("%w: open: %w", ErrBadSeal, err)
 	}
 	rumor, err := ParseRumor(inner, seal.PubKey)
 	if err != nil {
@@ -199,33 +252,34 @@ func Unwrap(ctx context.Context, recipient Opener, ev *nip01.Event, opts OpenOpt
 }
 
 // ParseRumor decodes a seal's plaintext and checks the rumor: its author is
-// sealAuthor, and its id, when it has one, is its hash.
+// sealAuthor (else ErrRumorAuthor), and its id, when it has one, is its hash
+// (else ErrBadRumor).
 func ParseRumor(plaintext, sealAuthor string) (*nip01.Event, error) {
 	rumor, err := decodeEvent(plaintext)
 	if err != nil {
-		return nil, fmt.Errorf("nip59: rumor: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrBadRumor, err)
 	}
 	if err := CheckRumorID(rumor); err != nil {
 		return nil, err
 	}
 	if !strings.EqualFold(rumor.PubKey, sealAuthor) {
-		return nil, fmt.Errorf("nip59: rumor claims author %s but the seal is signed by %s", rumor.PubKey, sealAuthor)
+		return nil, fmt.Errorf("%w: rumor claims author %s but the seal is signed by %s", ErrRumorAuthor, rumor.PubKey, sealAuthor)
 	}
 	return rumor, nil
 }
 
-// CheckRumorID refuses a rumor whose id is set but is not its hash. An empty
-// id is allowed: some senders leave it out.
+// CheckRumorID refuses a rumor whose id is set but is not its hash, with
+// ErrBadRumor. An empty id is allowed: some senders leave it out.
 func CheckRumorID(rumor *nip01.Event) error {
 	if rumor.ID == "" {
 		return nil
 	}
 	id, err := rumor.HashID()
 	if err != nil {
-		return fmt.Errorf("nip59: rumor: %w", err)
+		return fmt.Errorf("%w: %w", ErrBadRumor, err)
 	}
 	if !strings.EqualFold(rumor.ID, hex.EncodeToString(id)) {
-		return errors.New("nip59: rumor id does not match its content")
+		return fmt.Errorf("%w: rumor id does not match its content", ErrBadRumor)
 	}
 	return nil
 }

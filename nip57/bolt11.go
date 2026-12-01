@@ -41,7 +41,8 @@ func (i *Invoice) ExpiresAt() int64 { return i.Timestamp + i.Expiry }
 // is a minimal, dependency-free BOLT11 parser (see bolt11.go) — swap this
 // var for your own decoder (e.g. one backed by a full Lightning node
 // library) if you need routing hints, the payee node ID, or node-signature
-// verification beyond what nip57 itself requires.
+// verification beyond what nip57 itself requires. Package nip57/bolt11 is
+// that strict reader (signature, payment secret, every field) and a writer.
 var DecodeBolt11 = decodeBolt11
 
 // bolt11 tagged-field type values are the bech32-charset index of their

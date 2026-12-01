@@ -79,6 +79,7 @@ func (p *RelayPayload) UnmarshalJSON(data []byte) error {
 
 		p.Packet = &EventPacket{
 			Event: &event,
+			Raw:   params[1],
 		}
 
 	case "REQ":
@@ -121,6 +122,7 @@ func (p *RelayPayload) UnmarshalJSON(data []byte) error {
 
 		p.Packet = &AuthPacket{
 			Event: &event,
+			Raw:   params[1],
 		}
 
 	case "COUNT":
@@ -267,6 +269,10 @@ func (cp *ClosePacket) String() string {
 
 type AuthPacket struct {
 	Event *nip01.Event
+	// Raw is the event's JSON exactly as the frame carried it, set when the
+	// packet is read (nil on one built to send), so a caller can read it
+	// with its own, stricter reader. It is not used to write the packet.
+	Raw json.RawMessage
 }
 
 func (ap *AuthPacket) MarshalJSON() ([]byte, error) {
@@ -302,6 +308,10 @@ func (cp *CountPacket) MarshalJSON() ([]byte, error) {
 
 type EventPacket struct {
 	Event *nip01.Event
+	// Raw is the event's JSON exactly as the frame carried it, set when the
+	// packet is read (nil on one built to send), so a caller can read it
+	// with its own, stricter reader. It is not used to write the packet.
+	Raw json.RawMessage
 }
 
 func NewEventPacket(ev *nip01.Event) *EventPacket {
@@ -450,6 +460,11 @@ type EventSubscriptionResponse struct {
 	Event          *nip01.Event
 	// For sending raw bytes if available (optimization)
 	EventBytes []byte
+	// Raw is the event's JSON exactly as the relay sent it, set when the
+	// response is read: Event is encoding/json's lenient reading of it
+	// (case-folded keys, the last of two), Raw what a caller with a
+	// stricter reader reads instead. It is not used to write the response.
+	Raw json.RawMessage
 }
 
 func (esr *EventSubscriptionResponse) MarshalJSON() ([]byte, error) {
@@ -480,6 +495,7 @@ func (esr *EventSubscriptionResponse) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("invalid EVENT response length")
 	}
 	esr.SubscriptionID = strings.ReplaceAll(string(result[1]), `"`, "")
+	esr.Raw = result[2]
 	esr.Event = &nip01.Event{}
 	return json.Unmarshal(result[2], esr.Event)
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/nip44"
 	"github.com/ohstr/nmilat/nip46"
+	"github.com/ohstr/nmilat/nip46/internal/unchecked"
 	relayclient "github.com/ohstr/nmilat/relay/client"
 	"github.com/ohstr/nmilat/utils"
 )
@@ -47,11 +48,32 @@ type ServerConfig struct {
 	// It never receives decrypted content or key material.
 	Logf func(format string, args ...any)
 
+	// MaxMessageBytes is the largest message read from a relay; zero is
+	// relayclient.DefaultMaxMessageBytes. A larger one drops that relay's
+	// connection until it reconnects.
+	MaxMessageBytes int64
+
+	// Dial, if set, is how the server dials its relays: handshake headers,
+	// a custom dialer, or a Control that approves each resolved address
+	// (relayclient.DialOptions), so a relay name that resolves to an
+	// internal address can be refused.
+	Dial *relayclient.DialOptions
+
 	// Now overrides the clock, for tests.
 	Now func() time.Time
+
+	// Silent, if set, makes the server drop each request it reports true
+	// for, unanswered and undecided: a signer that is down or ignores an
+	// app, for tests. Only requests from relays (Run) pass through it.
+	Silent func(call *Call) bool
+	// Delay, if set, holds each response from a relay request for the
+	// duration it returns: a slow signer or network, for tests.
+	Delay func(call *Call) time.Duration
 }
 
-// Server is a NIP-46 remote signer listening on relays.
+// Server is a NIP-46 remote signer listening on relays. A request that
+// reaches it over several relays is handled once: each client's request id
+// is answered on the relay it came in on first.
 type Server struct {
 	cfg          ServerConfig
 	userPub      string
@@ -65,10 +87,12 @@ type Server struct {
 	secret    string
 	secretExp time.Time
 	life      context.Context
+	started   chan struct{} // closed once Run added the relays
 
 	decisionMu sync.Mutex
-	// clientMu guards clientLocks: one per client pubkey with a request in
-	// flight, serializing that client's authorize -> operation.
+	seen       *seenRequests // relay requests already taken, by client and id
+	// clientMu guards clientLocks: one per client pubkey with a session
+	// step (connect, logout) in flight, serializing that client's steps.
 	clientMu    sync.Mutex
 	clientLocks map[string]*clientLock
 }
@@ -145,12 +169,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		relays:       relays,
 		guard:        nip46.NewKeyGuard(guarded, cfg.Guard...),
 		clientLocks:  map[string]*clientLock{},
+		seen:         newSeenRequests(seenRequestsSize),
+		started:      make(chan struct{}),
 	}
 	filter := nip01.NewSubscriptionFilterGroup(&nip01.SubscriptionFilter{
 		Kinds: []int{nip46.KindRequest},
 		Tags:  map[string][]string{"p": {transportPub}},
 	})
-	s.pool, _ = relayclient.NewPool(relayclient.PoolConfig{Filter: filter, OnEvent: s.handleEvent, Signer: relayclient.KeySigner(transport), Logf: cfg.Logf})
+	s.pool, _ = relayclient.NewPool(relayclient.PoolConfig{Filter: filter, OnEvent: s.handleEvent, Signer: relayclient.KeySigner(transport), Logf: cfg.Logf, MaxMessageBytes: cfg.MaxMessageBytes, Dial: cfg.Dial})
 	return s, nil
 }
 
@@ -184,9 +210,24 @@ func (s *Server) Run(ctx context.Context) error {
 			s.cfg.Logf("skipping relay %s: %v", r, err)
 		}
 	}
+	close(s.started)
 	<-ctx.Done()
 	s.pool.Wait()
 	return nil
+}
+
+// WaitReady blocks until Run has started and every relay has registered
+// the server's subscription (or is down), or ctx ends. Requests are ephemeral: one an
+// app sends before its relay registered the subscription is lost, so a
+// server that hands out a bunker:// URI right after Run starts should wait
+// for this first.
+func (s *Server) WaitReady(ctx context.Context) error {
+	select {
+	case <-s.started:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return s.pool.WaitSynced(ctx)
 }
 
 // NewBunkerURI arms a fresh single-use secret, valid for ttl, and returns
@@ -283,7 +324,7 @@ func (s *Server) AcceptNostrconnectSchema(ctx context.Context, schema *nip46.Nos
 
 // handleEvent verifies, decrypts and answers one request event.
 func (s *Server) handleEvent(conn *relayclient.Connection, ev *nip01.Event) {
-	if err := ev.Verify(); err != nil {
+	if err := ev.Verify(nip01.WithoutPowCheck()); err != nil { // a request has no proof-of-work meaning
 		s.cfg.Logf("dropped unverifiable event %s", short(ev.ID))
 		return
 	}
@@ -301,10 +342,47 @@ func (s *Server) handleEvent(conn *relayclient.Connection, ev *nip01.Event) {
 		return
 	}
 
-	resp, err := s.Handle(s.lifeCtx(), req, encryption)
+	// One request reaches every relay the app publishes to: answer it once.
+	if !s.seen.add(strings.ToLower(req.PubKey), req.RequestID) {
+		return
+	}
+
+	ctx := s.lifeCtx()
+	if s.cfg.Silent != nil && s.cfg.Silent(s.newCall(req, encryption)) {
+		return
+	}
+	sendAuth := func(ctx context.Context, call *Call, authURL string, check bool) error {
+		build := nip46.NewAuthURLResponseEvent
+		if !check {
+			build = unchecked.AuthURLResponseEvent
+		}
+		ev, err := build(s.transportKey, call.Client, call.ID, authURL, call.Encryption)
+		if err != nil {
+			return err
+		}
+		if err := ev.Sign(s.transportKey); err != nil {
+			return err
+		}
+		if !conn.Send(ev) {
+			return fmt.Errorf("%w: %s closed", ErrNoRelay, conn.Relay())
+		}
+		return nil
+	}
+	resp, call, err := s.handle(ctx, req, encryption, sendAuth)
 	if err != nil {
 		s.cfg.Logf("could not build a response to %s", req.RequestID)
 		return
+	}
+	if s.cfg.Delay != nil {
+		if d := s.cfg.Delay(call); d > 0 {
+			t := time.NewTimer(d)
+			select {
+			case <-t.C:
+			case <-ctx.Done():
+				t.Stop()
+				return
+			}
+		}
 	}
 	if !conn.Send(resp) {
 		s.cfg.Logf("relay %s: closed before the response to %s went out", conn.Relay(), req.RequestID)
@@ -315,9 +393,24 @@ func (s *Server) handleEvent(conn *relayclient.Connection, ev *nip01.Event) {
 // the method (and the policy), reports the decision, and returns the
 // signed response event, encrypted with encryption. The error is only for
 // a response that could not be built. Useful for tests and for carrying
-// requests over another transport.
+// requests over another transport. Unlike a request from a relay, which
+// is answered once per client and id however many relays bring it, every
+// request passed to Handle is answered.
+//
+// A Call.SendAuthURL made while Handle runs fails: there is no relay to send
+// it on.
 func (s *Server) Handle(ctx context.Context, req *nip46.RequestEvent, encryption string) (*nip01.Event, error) {
-	call := &Call{ID: req.RequestID, Method: req.Method, Params: req.Params, Client: strings.ToLower(req.PubKey), Encryption: encryption}
+	resp, _, err := s.handle(ctx, req, encryption, nil)
+	return resp, err
+}
+
+func (s *Server) newCall(req *nip46.RequestEvent, encryption string) *Call {
+	return &Call{ID: req.RequestID, Method: req.Method, Params: append([]string(nil), req.Params...), Client: strings.ToLower(req.PubKey), Encryption: encryption}
+}
+
+func (s *Server) handle(ctx context.Context, req *nip46.RequestEvent, encryption string, sendAuth func(context.Context, *Call, string, bool) error) (*nip01.Event, *Call, error) {
+	call := s.newCall(req, encryption)
+	call.sendAuth = sendAuth
 	result, err := s.dispatch(ctx, call)
 	s.decide(call, result, err)
 
@@ -328,12 +421,12 @@ func (s *Server) Handle(ctx context.Context, req *nip46.RequestEvent, encryption
 		resp, err = nip46.NewResponseEvent(s.transportKey, call.Client, call.ID, result, encryption)
 	}
 	if err != nil {
-		return nil, err
+		return nil, call, err
 	}
 	if err := resp.Sign(s.transportKey); err != nil {
-		return nil, err
+		return nil, call, err
 	}
-	return resp, nil
+	return resp, call, nil
 }
 
 func (s *Server) lifeCtx() context.Context {
@@ -388,7 +481,7 @@ type clientLock struct {
 	users int
 }
 
-// lockClient waits until no other request of client runs authorize ->
+// lockClient waits until no other session step of client runs authorize ->
 // operation, or ctx ends. unlock releases it.
 func (s *Server) lockClient(ctx context.Context, client string) (unlock func(), err error) {
 	s.clientMu.Lock()
@@ -415,14 +508,22 @@ func (s *Server) lockClient(ctx context.Context, client string) (unlock func(), 
 	}
 }
 
-// authorized runs the policy, then do, one request of the calling client at
-// a time; other clients' requests run concurrently.
+// sessionStep reports a request that sets up or ends a client's session.
+func sessionStep(method string) bool {
+	return method == nip46.MethodConnect || method == nip46.MethodLogout
+}
+
+// authorized runs the policy, then do. Requests run concurrently, also a
+// client's own, except its session steps (connect, logout), which run one
+// at a time per client.
 func (s *Server) authorized(ctx context.Context, call *Call, do func() (string, error)) (string, error) {
-	unlock, err := s.lockClient(ctx, call.Client)
-	if err != nil {
-		return "", err
+	if sessionStep(call.Method) {
+		unlock, err := s.lockClient(ctx, call.Client)
+		if err != nil {
+			return "", err
+		}
+		defer unlock()
 	}
-	defer unlock()
 	if err := s.cfg.Policy.Authorize(ctx, call); err != nil {
 		return "", nip46.AsRefusal(err)
 	}
@@ -569,4 +670,38 @@ func short(s string) string {
 		return s
 	}
 	return s[:8]
+}
+
+// seenRequestsSize is how many relay requests the server remembers to
+// answer each once.
+const seenRequestsSize = 10_000
+
+// seenRequests is a bounded set of (client, request id): the oldest is
+// forgotten first.
+type seenRequests struct {
+	mu   sync.Mutex
+	set  map[string]struct{}
+	ring []string
+	next int
+}
+
+func newSeenRequests(size int) *seenRequests {
+	return &seenRequests{set: map[string]struct{}{}, ring: make([]string, size)}
+}
+
+// add records client's request id and reports whether it was new.
+func (s *seenRequests) add(client, id string) bool {
+	key := client + "\x00" + id
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.set[key]; ok {
+		return false
+	}
+	if old := s.ring[s.next]; old != "" {
+		delete(s.set, old)
+	}
+	s.ring[s.next] = key
+	s.set[key] = struct{}{}
+	s.next = (s.next + 1) % len(s.ring)
+	return true
 }

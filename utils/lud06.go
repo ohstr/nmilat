@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -54,27 +54,17 @@ func ParsePayMetadataChains(metadata string) []string {
 }
 
 // FetchLud16PayResponse fetches and parses a LUD-16 identifier's LNURL-pay
-// document. Returns an error only for a transport failure, a non-200
-// response, or a document missing its callback URL; a malformed metadata
+// document (http for an .onion domain). A transport failure, a 5xx or a 429
+// is ErrLNURLUnreachable; another non-200 response, an ERROR reply or a
+// document missing its callback URL is an *LNURLError. A malformed metadata
 // field degrades to Chains = ["bitcoin"] instead of failing the whole fetch.
+// FetchPayResponse also takes a bech32 LNURL.
 func FetchLud16PayResponse(ctx context.Context, client *http.Client, lud16 string) (*PayResponse, error) {
 	endpoint := GetLud16URL(lud16)
 	if endpoint == "" {
-		return nil, fmt.Errorf("invalid lud16 identifier %q", lud16)
+		return nil, &LNURLError{Reason: fmt.Sprintf("invalid lud16 identifier %q", lud16)}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("lud16 %q: unexpected status %d", lud16, resp.StatusCode)
-	}
-	body, err := io.ReadAll(resp.Body)
+	body, err := getLNURL(ctx, client, endpoint, false)
 	if err != nil {
 		return nil, err
 	}
@@ -82,8 +72,8 @@ func FetchLud16PayResponse(ctx context.Context, client *http.Client, lud16 strin
 }
 
 // ParsePayResponse parses an LNURL-pay document fetched for lud16. A
-// LUD-06 {"status":"ERROR"} reply or a document without a callback is an
-// error.
+// LUD-06 {"status":"ERROR"} reply, a body that is not JSON or a document
+// without a callback is an *LNURLError. CheckPayRequest checks the rest.
 func ParsePayResponse(lud16 string, body []byte) (*PayResponse, error) {
 	var wire struct {
 		Status         string `json:"status"`
@@ -98,13 +88,13 @@ func ParsePayResponse(lud16 string, body []byte) (*PayResponse, error) {
 		NostrPubkey    string `json:"nostrPubkey"`
 	}
 	if err := json.Unmarshal(body, &wire); err != nil {
-		return nil, fmt.Errorf("lud16 %q: parse pay response: %w", lud16, err)
+		return nil, &LNURLError{Reason: fmt.Sprintf("lud16 %q: parse pay response: %v", lud16, err), Err: err}
 	}
 	if strings.EqualFold(wire.Status, "ERROR") {
-		return nil, fmt.Errorf("lud16 %q: %s", lud16, wire.Reason)
+		return nil, &LNURLError{Reason: fmt.Sprintf("lud16 %q: %s", lud16, wire.Reason)}
 	}
 	if wire.Callback == "" {
-		return nil, fmt.Errorf("lud16 %q: pay response has no callback", lud16)
+		return nil, &LNURLError{Reason: fmt.Sprintf("lud16 %q: pay response has no callback", lud16)}
 	}
 
 	return &PayResponse{
@@ -121,7 +111,8 @@ func ParsePayResponse(lud16 string, body []byte) (*PayResponse, error) {
 }
 
 // ErrPayCallbackFailed is returned when an LNURL-pay callback does not
-// return an invoice.
+// return an invoice: an *LNURLError from the callback, or an
+// ErrLNURLUnreachable for its 5xx or 429 status, matches it.
 var ErrPayCallbackFailed = errors.New("lnurl: callback did not return an invoice")
 
 // PayInvoiceParams are the query parameters for an LNURL-pay callback.
@@ -133,14 +124,17 @@ type PayInvoiceParams struct {
 }
 
 // RequestPayInvoice calls pay's LNURL-pay callback (LUD-06 step 2) and
-// returns the BOLT11 invoice. An {"status":"ERROR","reason":...} reply, a
-// non-200 status, or an empty "pr" is reported as ErrPayCallbackFailed.
+// returns the BOLT11 invoice, unchecked (PayResponse.CheckInvoice checks
+// it). A transport failure, a 5xx or a 429 is ErrLNURLUnreachable; an
+// {"status":"ERROR","reason":...} reply, another non-200 status or an empty
+// "pr" is an *LNURLError. Both match ErrPayCallbackFailed, except a
+// transport failure.
 func RequestPayInvoice(ctx context.Context, client *http.Client, pay *PayResponse, p PayInvoiceParams) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pay.Callback, nil)
+	u, err := url.Parse(pay.Callback)
 	if err != nil {
-		return "", err
+		return "", &LNURLError{Reason: "callback is not a URL", Err: err, callback: true}
 	}
-	q := req.URL.Query()
+	q := u.Query()
 	q.Set("amount", fmt.Sprintf("%d", p.AmountMsat))
 	if p.Nostr != "" {
 		q.Set("nostr", p.Nostr)
@@ -155,18 +149,12 @@ func RequestPayInvoice(ctx context.Context, client *http.Client, pay *PayRespons
 		}
 		q.Set("comment", string(comment))
 	}
-	req.URL.RawQuery = q.Encode()
+	u.RawQuery = q.Encode()
 
-	resp, err := client.Do(req)
+	body, err := getLNURL(ctx, client, u.String(), true)
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	if err != nil {
-		return "", err
-	}
-
 	var wire struct {
 		PR     string `json:"pr"`
 		Status string `json:"status"`
@@ -174,15 +162,15 @@ func RequestPayInvoice(ctx context.Context, client *http.Client, pay *PayRespons
 		Error  string `json:"error"`
 	}
 	_ = json.Unmarshal(body, &wire)
-	if resp.StatusCode != http.StatusOK || wire.Status == "ERROR" || wire.PR == "" {
+	if strings.EqualFold(wire.Status, "ERROR") || wire.PR == "" {
 		reason := wire.Reason
 		if reason == "" {
 			reason = wire.Error
 		}
 		if reason == "" {
-			reason = fmt.Sprintf("status %d", resp.StatusCode)
+			reason = "no invoice in the answer"
 		}
-		return "", fmt.Errorf("%w: %s", ErrPayCallbackFailed, reason)
+		return "", &LNURLError{Reason: "callback: " + reason, callback: true}
 	}
 	return wire.PR, nil
 }

@@ -328,6 +328,8 @@ func TestConnection_Subscribe(t *testing.T) {
 		t.Fatal("expected a non-empty subscription ID")
 	}
 
+	// done closes with events at EOSE, while the event may still sit in
+	// events' buffer: read events until it is closed, not until done.
 	var got []*nip01.Event
 loop:
 	for {
@@ -337,11 +339,14 @@ loop:
 				break loop
 			}
 			got = append(got, ev.Event)
-		case <-done:
-			break loop
 		case <-ctx.Done():
 			t.Fatal("timed out waiting for events")
 		}
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("done not closed after events")
 	}
 
 	if len(got) != 1 || got[0].ID != event.ID {

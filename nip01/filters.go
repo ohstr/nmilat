@@ -7,6 +7,11 @@ import (
 	"strings"
 )
 
+// SubscriptionFilter is a NIP-01 filter. Tags holds the "#x" conditions: an
+// event matches "#x" when one of its x tags has a first value in the list
+// (NIP-01 indexes only a tag's first value). A key whose list is nil or empty
+// matches no event, and marshals as "#x":[]; delete the key to leave x
+// unconstrained.
 type SubscriptionFilter struct {
 	IDs     []string            `json:"ids,omitempty"`
 	Authors []string            `json:"authors,omitempty"`
@@ -105,7 +110,11 @@ func (sf SubscriptionFilter) MarshalJSON() ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		valuesJSON, err := json.Marshal(sf.Tags[k])
+		values := sf.Tags[k]
+		if values == nil {
+			values = []string{} // never "#x":null; it matches nothing either way
+		}
+		valuesJSON, err := json.Marshal(values)
 		if err != nil {
 			return nil, err
 		}
@@ -164,6 +173,16 @@ func (sf *SubscriptionFilter) Match(event *Event) bool {
 	return true
 }
 
+// MatchIgnoringTimestamps is Match without the Since and Until bounds: for a
+// client that resumes a subscription from an earlier since than it asked
+// for, or receives events whose created_at is deliberately in the past
+// (NIP-59 gift wraps).
+func (sf *SubscriptionFilter) MatchIgnoringTimestamps(event *Event) bool {
+	c := *sf
+	c.Since, c.Until = 0, 0
+	return c.Match(event)
+}
+
 // hasMatchingPrefix reports whether any entry in candidates that is
 // shorter than a full 32-byte hex id/pubkey is a prefix of full.
 func hasMatchingPrefix(candidates []string, full string) bool {
@@ -176,17 +195,20 @@ func hasMatchingPrefix(candidates []string, full string) bool {
 }
 
 // eventHasTagValue reports whether tags has an entry named tagKey whose
-// value is one of wanted, without allocating an intermediate slice of
-// matches the way Event.GetTag would.
+// first value is one of wanted. NIP-01 indexes only the first value of a
+// tag, so ["e", id, relay, marker] matches #e on id alone, never on its relay
+// hint or marker; this is also what the relay store's tag index holds.
+//
+// A tag key with no wanted values (nil or empty) matches no event: no value
+// can be one of an empty list. Delete the key from Tags to leave the tag
+// unconstrained.
 func eventHasTagValue(tags [][]string, tagKey string, wanted []string) bool {
 	for _, tag := range tags {
 		if len(tag) < 2 || tag[0] != tagKey {
 			continue
 		}
-		for _, v := range tag[1:] {
-			if slices.Contains(wanted, v) {
-				return true
-			}
+		if slices.Contains(wanted, tag[1]) {
+			return true
 		}
 	}
 	return false

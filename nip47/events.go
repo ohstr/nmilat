@@ -141,7 +141,7 @@ func NewRequestEvent(appPrivKey, walletPubkey, method string, params any, encryp
 
 	return &nip01.Event{
 		PubKey:    appPubkey,
-		CreatedAt: uint64(time.Now().Unix()),
+		CreatedAt: uint64(o.createdAt().Unix()),
 		Kind:      KindNWCRequest,
 		Tags:      tags,
 		Content:   content,
@@ -274,6 +274,23 @@ func ParseResponseEvent(event *nip01.Event, appPrivKey string) (*ResponseEvent, 
 // responses would otherwise have every one of them misinterpreted as
 // legacy NIP-04 ciphertext and fail to decrypt.
 func ParseResponseEventWithFallback(event *nip01.Event, appPrivKey, fallbackEncryption string) (*ResponseEvent, error) {
+	return parseResponse(event, fallbackEncryption, func(enc, peer, ct string) (string, error) {
+		return decryptContent(ct, enc, appPrivKey, peer)
+	})
+}
+
+// decryptFunc decrypts ct from peer with encryption.
+type decryptFunc func(encryption, peer, ct string) (string, error)
+
+// taggedEncryption is event's encryption tag, or fallback without one.
+func taggedEncryption(event *nip01.Event, fallback string) string {
+	if enc, err := utils.FindUniqueEventTagValue(event.Tags, "encryption"); err == nil && enc != "" {
+		return enc
+	}
+	return fallback
+}
+
+func parseResponse(event *nip01.Event, fallbackEncryption string, decrypt decryptFunc) (*ResponseEvent, error) {
 	if event.Kind != KindNWCResponse {
 		return nil, fmt.Errorf("invalid kind %d, expected %d", event.Kind, KindNWCResponse)
 	}
@@ -290,12 +307,7 @@ func ParseResponseEventWithFallback(event *nip01.Event, appPrivKey, fallbackEncr
 		return nil, fmt.Errorf("response d tag: %w", err)
 	}
 
-	encryption := fallbackEncryption
-	if enc, err := utils.FindUniqueEventTagValue(event.Tags, "encryption"); err == nil && enc != "" {
-		encryption = enc
-	}
-
-	plaintext, err := decryptContent(event.Content, encryption, appPrivKey, event.PubKey)
+	plaintext, err := decrypt(taggedEncryption(event, fallbackEncryption), event.PubKey, event.Content)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt response: %w", err)
 	}
@@ -352,6 +364,12 @@ func NewNotificationEvent(walletPrivKey, appPubkey string, notif Notification, u
 // ParseNotificationEvent decrypts and parses a notification event (kind
 // 23197 or legacy 23196) received by the client.
 func ParseNotificationEvent(event *nip01.Event, appPrivKey string) (*Notification, error) {
+	return parseNotification(event, func(enc, peer, ct string) (string, error) {
+		return decryptContent(ct, enc, appPrivKey, peer)
+	})
+}
+
+func parseNotification(event *nip01.Event, decrypt decryptFunc) (*Notification, error) {
 	var encryption string
 	switch event.Kind {
 	case KindNWCNotification:
@@ -362,7 +380,7 @@ func ParseNotificationEvent(event *nip01.Event, appPrivKey string) (*Notificatio
 		return nil, fmt.Errorf("invalid kind %d, expected %d or %d", event.Kind, KindNWCNotification, KindNWCLegacyNotification)
 	}
 
-	plaintext, err := decryptContent(event.Content, encryption, appPrivKey, event.PubKey)
+	plaintext, err := decrypt(encryption, event.PubKey, event.Content)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt notification: %w", err)
 	}
@@ -380,6 +398,20 @@ type RequestOption func(*requestOptions)
 type requestOptions struct {
 	expiration    int64
 	expirationSet bool
+	now           func() time.Time
+}
+
+func (o *requestOptions) createdAt() time.Time {
+	if o.now != nil {
+		return o.now()
+	}
+	return time.Now()
+}
+
+// WithNow sets the clock the request's created_at is read from, instead of
+// time.Now: a caller's own clock, or a fixed one in tests.
+func WithNow(now func() time.Time) RequestOption {
+	return func(o *requestOptions) { o.now = now }
 }
 
 // WithExpiration adds ["expiration", "<decimal>"] to the request (the NIP-47

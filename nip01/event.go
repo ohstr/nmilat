@@ -7,10 +7,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 
+	btcec "github.com/flokiorg/go-flokicoin/crypto"
 	"github.com/flokiorg/go-flokicoin/crypto/schnorr"
 	"github.com/ohstr/nmilat/nip13"
 	"github.com/ohstr/nmilat/utils"
@@ -24,6 +26,20 @@ type Event struct {
 	Tags      [][]string `json:"tags"`
 	Content   string     `json:"content"`
 	Sig       string     `json:"sig"`
+}
+
+// MarshalJSON writes nil Tags as [] rather than null: NIP-01 defines tags as
+// an array, and relays may refuse an event whose tags is null. The id is
+// unaffected, since Serialize already writes nil tags as [].
+//
+// A value receiver, so an Event marshalled by value (a field or slice element)
+// gets the same treatment.
+func (ev Event) MarshalJSON() ([]byte, error) {
+	type alias Event
+	if ev.Tags == nil {
+		ev.Tags = [][]string{}
+	}
+	return json.Marshal(alias(ev))
 }
 
 // NewEvent builds an unsigned event. Sign() derives and overwrites PubKey
@@ -240,21 +256,33 @@ func (ev *Event) Verify(opts ...VerifyOption) error {
 	return nil
 }
 
+// Sign signs ev with a private key given as 64 hex characters, setting its
+// PubKey, ID and Sig. SignWithKey takes the key as a parsed key instead, so a
+// caller holding the secret as bytes never builds a string of it.
 func (ev *Event) Sign(privateKey string) error {
 
 	privKey, err := utils.ParsePrivateKeyHex(privateKey)
 	if err != nil {
 		return fmt.Errorf("invalid private key: %w", err)
 	}
-	pubKey := privKey.PubKey()
-	publicKeyBytes := pubKey.SerializeCompressed()
+	defer privKey.Zero()
+	return ev.SignWithKey(privKey)
+}
 
-	// set public key to the event
-	ev.PubKey = hex.EncodeToString(publicKeyBytes[1:])
+// SignWithKey sets ev's PubKey from privKey, then its ID and its BIP-340 Sig.
+// Build privKey from raw bytes with utils.ParsePrivateKey; privKey is not
+// retained.
+func (ev *Event) SignWithKey(privKey *btcec.PrivateKey) error {
+	if privKey == nil {
+		return fmt.Errorf("invalid private key: nil")
+	}
+	ev.PubKey = utils.PublicKeyHex(privKey)
 
-	genEventIDBytes, _ := ev.HashID()
+	genEventIDBytes, err := ev.HashID()
+	if err != nil {
+		return fmt.Errorf("failed to hash event: %w", err)
+	}
 
-	// sign it
 	sig, err := schnorr.Sign(privKey, genEventIDBytes)
 	if err != nil {
 		return fmt.Errorf("failed to sign event: %w", err)

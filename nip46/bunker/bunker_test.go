@@ -98,7 +98,9 @@ func startServer(t *testing.T, cfg ServerConfig) *harness {
 		cancel()
 		<-done
 	})
-	waitConnected(t, srv.RelayStatuses)
+	if err := srv.WaitReady(ctx5(t)); err != nil {
+		t.Fatal(err)
+	}
 	return h
 }
 
@@ -152,18 +154,27 @@ func TestURIRoundTrip(t *testing.T) {
 	if got.SignerPubKey != u.SignerPubKey || got.Secret != "s3" || strings.Join(got.Relays, ",") != strings.Join(u.Relays, ",") {
 		t.Errorf("round trip = %+v", got)
 	}
-	got, err = ParseURI("bunker://" + strings.ToUpper(k.PubKey()) + "?relay=relay.example&relay=https://nope")
-	if err != nil || got.Relays[0] != "wss://relay.example" || len(got.Relays) != 1 || got.Secret != "" {
-		t.Errorf("schemeless relay = %+v, %v", got, err)
+	got, err = ParseURI("bunker://" + strings.ToUpper(k.PubKey()) + "?relay=wss://relay.example")
+	if err != nil || got.SignerPubKey != k.PubKey() || len(got.Relays) != 1 || got.Secret != "" {
+		t.Errorf("upper-case key = %+v, %v", got, err)
 	}
+	const secret = "s3cr3t-pairing"
 	for _, bad := range []string{
-		"nostrconnect://" + k.PubKey() + "?relay=wss://r",
-		"bunker://nothex?relay=wss://r",
-		"bunker://" + k.PubKey(),
-		"bunker://" + k.PubKey() + "?relay=http://r",
+		"nostrconnect://" + k.PubKey() + "?relay=wss://r&secret=" + secret,
+		"bunker://nothex?relay=wss://r&secret=" + secret,
+		"bunker://" + strings.Repeat("f", 64) + "?relay=wss://r&secret=" + secret, // not on the curve
+		"bunker://" + k.PubKey() + "?secret=" + secret,
+		"bunker://" + k.PubKey() + "?relay=http://r&secret=" + secret,
+		"bunker://" + k.PubKey() + "?relay=relay.example&secret=" + secret, // no scheme: refused, not guessed
+		"bunker://" + k.PubKey() + "?relay=wss://good&relay=https://nope&secret=" + secret,
+		"bunker://" + k.PubKey() + "?relay=wss://&secret=" + secret,
+		"bunker://" + k.PubKey() + "%zz?relay=wss://r&secret=" + secret, // url.Parse fails, and its error quotes the URI
 	} {
-		if _, err := ParseURI(bad); err == nil {
-			t.Errorf("ParseURI(%q) succeeded", bad)
+		_, err := ParseURI(bad)
+		if !errors.Is(err, ErrInvalidURI) {
+			t.Errorf("ParseURI(%q) = %v", bad, err)
+		} else if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), k.PubKey()) {
+			t.Errorf("ParseURI error quotes the URI: %v", err)
 		}
 	}
 }

@@ -28,10 +28,11 @@ type Invoice struct {
 	NodePriv string
 }
 
-// SignedBolt11 encodes and signs inv as BOLT11 requires: the signature is a
-// recoverable secp256k1 signature over sha256(hrp ‖ data), so a strict
-// decoder recovers the payee from it. The amount uses the largest multiplier
-// that writes it exactly.
+// SignedBolt11 encodes and signs inv for the lenient nip57.DecodeBolt11: the
+// signature is a recoverable secp256k1 signature over sha256(hrp ‖ data),
+// but there is no payment secret, so nip57/bolt11 refuses it (its Encode
+// writes a complete invoice). The amount uses the largest multiplier that
+// writes it exactly.
 func SignedBolt11(inv Invoice) (string, error) {
 	if len(inv.PaymentHash) != 32 {
 		return "", errors.New("nip57test: payment hash must be 32 bytes")

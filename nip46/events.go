@@ -1,7 +1,9 @@
 package nip46
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -204,5 +206,108 @@ func ParseResponseEventAs(event *nip01.Event, recipientPrivKey, encryption strin
 		return nil, fmt.Errorf("unmarshal response: %w", err)
 	}
 
+	return &ResponseEvent{Event: event, Response: resp}, nil
+}
+
+// NewRequestEventWith is NewRequestEvent with the sender's key as a Key: it
+// builds the kind:24133 request to recipientPubkey, encrypts it through key
+// and signs it, so the sender's secret never becomes a string here.
+func NewRequestEventWith(ctx context.Context, key Key, recipientPubkey, method string, params []string, encryption string) (event *nip01.Event, requestID string, err error) {
+	id, err := uuid.NewRandom()
+	if err != nil {
+		return nil, "", fmt.Errorf("generate request id: %w", err)
+	}
+	requestID = id.String()
+	if params == nil {
+		params = []string{}
+	}
+	plaintext, err := json.Marshal(Request{RequestID: requestID, Method: method, Params: params})
+	if err != nil {
+		return nil, "", fmt.Errorf("marshal request: %w", err)
+	}
+	ev, err := sealedEvent(ctx, key, recipientPubkey, string(plaintext), encryption)
+	if err != nil {
+		return nil, "", fmt.Errorf("request: %w", err)
+	}
+	return ev, requestID, nil
+}
+
+// NewResponseEventWith is NewResponseEvent with the sender's key as a Key;
+// the event comes back signed.
+func NewResponseEventWith(ctx context.Context, key Key, recipientPubkey, requestID, result, encryption string) (*nip01.Event, error) {
+	return responseEventWith(ctx, key, recipientPubkey, Response{RequestID: requestID, Result: result}, encryption)
+}
+
+// NewErrorResponseEventWith is NewErrorResponseEvent with the sender's key
+// as a Key; the event comes back signed.
+func NewErrorResponseEventWith(ctx context.Context, key Key, recipientPubkey, requestID, errMsg, encryption string) (*nip01.Event, error) {
+	return responseEventWith(ctx, key, recipientPubkey, Response{RequestID: requestID, Error: errMsg}, encryption)
+}
+
+func responseEventWith(ctx context.Context, key Key, recipientPubkey string, resp Response, encryption string) (*nip01.Event, error) {
+	plaintext, err := json.Marshal(resp)
+	if err != nil {
+		return nil, fmt.Errorf("marshal response: %w", err)
+	}
+	ev, err := sealedEvent(ctx, key, recipientPubkey, string(plaintext), encryption)
+	if err != nil {
+		return nil, fmt.Errorf("response: %w", err)
+	}
+	return ev, nil
+}
+
+// sealedEvent is a signed kind:24133 from key to recipientPubkey whose
+// content is plaintext encrypted with encryption.
+func sealedEvent(ctx context.Context, key Key, recipientPubkey, plaintext, encryption string) (*nip01.Event, error) {
+	if key == nil {
+		return nil, errors.New("no key")
+	}
+	if encryption != EncryptionNIP04 && encryption != EncryptionNIP44V2 {
+		return nil, fmt.Errorf("%w: %q", ErrUnsupportedEncryption, encryption)
+	}
+	content, err := key.Encrypt(ctx, encryption, recipientPubkey, plaintext)
+	if err != nil {
+		return nil, fmt.Errorf("encrypt: %w", err)
+	}
+	tags := [][]string{{"p", recipientPubkey}}
+	if encryption == EncryptionNIP44V2 {
+		tags = append(tags, []string{"encryption", encryption})
+	}
+	ev := nip01.NewUnsignedEvent(KindRequest, key.PubKey(), content, tags...)
+	if err := key.Sign(ctx, ev); err != nil {
+		return nil, fmt.Errorf("sign: %w", err)
+	}
+	return ev, nil
+}
+
+// ParseRequestEventWith is ParseRequestEventAs decrypting through key.
+func ParseRequestEventWith(ctx context.Context, key Key, event *nip01.Event, encryption string) (*RequestEvent, error) {
+	if event.Kind != KindRequest {
+		return nil, fmt.Errorf("%w: got %d, want %d", ErrWrongKind, event.Kind, KindRequest)
+	}
+	plaintext, err := key.Decrypt(ctx, encryption, event.PubKey, event.Content)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt request: %w", err)
+	}
+	var req Request
+	if err := json.Unmarshal([]byte(plaintext), &req); err != nil {
+		return nil, fmt.Errorf("unmarshal request: %w", err)
+	}
+	return &RequestEvent{Event: event, Request: req}, nil
+}
+
+// ParseResponseEventWith is ParseResponseEventAs decrypting through key.
+func ParseResponseEventWith(ctx context.Context, key Key, event *nip01.Event, encryption string) (*ResponseEvent, error) {
+	if event.Kind != KindRequest {
+		return nil, fmt.Errorf("%w: got %d, want %d", ErrWrongKind, event.Kind, KindRequest)
+	}
+	plaintext, err := key.Decrypt(ctx, encryption, event.PubKey, event.Content)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt response: %w", err)
+	}
+	var resp Response
+	if err := json.Unmarshal([]byte(plaintext), &resp); err != nil {
+		return nil, fmt.Errorf("unmarshal response: %w", err)
+	}
 	return &ResponseEvent{Event: event, Response: resp}, nil
 }

@@ -2,7 +2,6 @@ package relay
 
 import (
 	"context"
-	"fmt"
 	"net/url"
 	"slices"
 	"strconv"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/nip11"
+	"github.com/ohstr/nmilat/utils"
 )
 
 // KindRelayDiscovery is NIP-66's relay discovery event, here published by
@@ -39,32 +39,9 @@ type RelayDiscovery struct {
 	ZapTotals map[Coin]uint64
 }
 
-// NormalizeRelayURL lowercases scheme and host, drops a default port and
-// gives an empty path a trailing slash.
-func NormalizeRelayURL(raw string) (string, error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" {
-		return "", fmt.Errorf("invalid relay URL %q", raw)
-	}
-	u.Scheme = strings.ToLower(u.Scheme)
-	if u.Scheme != "ws" && u.Scheme != "wss" {
-		return "", fmt.Errorf("invalid relay URL %q: want ws:// or wss://", raw)
-	}
-	host := strings.ToLower(u.Hostname())
-	port := u.Port()
-	if (u.Scheme == "wss" && port == "443") || (u.Scheme == "ws" && port == "80") {
-		port = ""
-	}
-	u.Host = host
-	if port != "" {
-		u.Host = host + ":" + port
-	}
-	if u.Path == "" {
-		u.Path = "/"
-	}
-	u.RawQuery, u.Fragment, u.User = "", "", nil
-	return u.String(), nil
-}
+// NormalizeRelayURL is utils.NormalizeRelayURL, kept here for callers of
+// the engine; a client should import utils instead of this package.
+func NormalizeRelayURL(raw string) (string, error) { return utils.NormalizeRelayURL(raw) }
 
 // Event builds the unsigned kind 30166.
 func (d RelayDiscovery) Event() (*nip01.Event, error) {

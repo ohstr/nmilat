@@ -24,7 +24,11 @@ func GetLud16URL(lud16 string) string {
 	if !ok {
 		return ""
 	}
-	return fmt.Sprintf("https://%s/.well-known/lnurlp/%s", domain, url.PathEscape(name))
+	scheme := "https"
+	if IsOnionHost(domain) {
+		scheme = "http" // LUD-16: an .onion domain is reached over http
+	}
+	return fmt.Sprintf("%s://%s/.well-known/lnurlp/%s", scheme, domain, url.PathEscape(name))
 }
 
 // GetDomainOnly extracts the domain from a NIP-05 or LUD-16 identifier.
