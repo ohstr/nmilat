@@ -1067,6 +1067,7 @@ privacy and performance fixes.
 
 ### Fixed
 
+- Fixes NIP-42 AUTH accepting an empty `relay` tag on a relay with no configured URL, and refusing a `wss://` tag on a relay configured `ws://` behind a TLS proxy: the tag now matches by host, port and path (`nip42.RelayURLsMatch`), and the scheme may only upgrade, never `ws://` to `wss://`. (#254)
 - Fixes `relayclient` connections reading a relay's messages without a size limit, so one hostile relay could exhaust memory: a message over `ConnectionConfig.MaxMessageBytes` (default `DefaultMaxMessageBytes`, 2 MiB, lowered to a relay's NIP-11 `max_message_length` given as `RelayMaxMessageLength`) now ends that connection with `ErrMessageTooLarge`, which the pools treat as any relay failure, and `PoolConfig`, `SharedPoolConfig`, `bunker.ServerConfig` and `ClientOptions` take the limit. permessage-deflate is now off unless `EnableCompression` is set, and then the inflated message is capped too, so a deflate bomb fails the same way. (4047aaa)
 - Fixes `bunker.Server` handling a request twice when it arrives over two relays: each client's request id is now decided and answered once, so a duplicate connect no longer sends a refusal after the pairing's ack. (1fa4ead)
 - Fixes NIP-46 and NIP-47 answers lost to a relay that had not yet registered the answer subscription: `bunker.Client` sends nothing before its subscription is `Ready` and `NewPairing` waits for it, the bunker server answers a `nostrconnect://` URI only on a synced connection, and `PoolNWCClient` subscribes with `WaitReady`. (9b2d806)
