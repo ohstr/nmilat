@@ -29,7 +29,7 @@ Adds NIP-CASH's private transport and wallet protocols, remote signers, a reconn
 - Adds `ReadAllEventsFromRelay`, which pages a query to its end without skipping events that share a second. (#87)
 - Adds `ConnectionConfig.TLSClientConfig` and `Dial` (`DialOptions`: headers, a custom dialer and `Control`, which can refuse a resolved address such as an internal one). (09098c9, 95c809d)
 - Adds to `NWCClient` payment notifications (`Notifications`), `Done`, `CallWithOptions` and options for the key, TLS, dialer, clock and answer wait. `PoolNWCClient` runs the same calls over a `SharedPool`. (#116, #188, #220, c772dd4, 9031975)
-- Adds `ErrNotSent` and `ErrMaybeSent` to a failed wallet or remote-signer call. Look a payment up before repeating it after `ErrMaybeSent`: the wallet may have paid. (#PRNUM)
+- Adds `ErrNotSent` and `ErrMaybeSent` to a failed wallet or remote-signer call. Look a payment up before repeating it after `ErrMaybeSent`: the wallet may have paid. (#255)
 
 #### Relay engine (`relay`)
 
@@ -88,7 +88,7 @@ Adds NIP-CASH's private transport and wallet protocols, remote signers, a reconn
 
 #### Breaking: build
 
-- Requires Go 1.26.12. (#89, #161, #254, #PRNUM)
+- Requires Go 1.26.12. (#89, #161, #254, #255)
 
 #### Breaking: relay storage and behavior
 
@@ -184,7 +184,7 @@ Adds NIP-CASH's private transport and wallet protocols, remote signers, a reconn
 - Fixes `nip59.Wrap` putting the real send time on seals and wraps; both are now randomized into the past. (#39)
 - Fixes `nip98.VerifyAuthHeader` reading a header of any size; it refuses one over 16 KiB. (0d612d6)
 - Checks the proof-of-work floor before the signature, so a flood of events without work costs the relay less. (#39)
-- Updates Go to 1.26.12 and `golang.org/x/net` to 0.65.0 for their security fixes, and gorilla/websocket for its weak mask keys (GO-2026-6278). (#89, #161, #254, #PRNUM)
+- Updates Go to 1.26.12 and `golang.org/x/net` to 0.65.0 for their security fixes, and gorilla/websocket for its weak mask keys (GO-2026-6278). (#89, #161, #254, #255)
 
 #### Relay engine
 
@@ -211,8 +211,8 @@ Adds NIP-CASH's private transport and wallet protocols, remote signers, a reconn
 - Fixes `nip01.Event` encoding nil tags as `null`, and `SubscriptionFilter` losing its tag filters when marshalled by value. (3f51a07, #206)
 - Fixes `NWCClient` using only the pairing's first relay: it now tries every relay and moves on when one stays silent or closes. (#43, #220)
 - Fixes `NewConnection` ignoring the caller's context during the handshake. (#74)
-- Fixes `relay/client` dropping messages, such as a payment result, that arrived just before the connection ended. (#PRNUM)
-- Fixes events holding many `<`, `>` or `&` growing past a client's read limit: relays and clients now send these characters unescaped. (#PRNUM)
+- Fixes `relay/client` dropping messages, such as a payment result, that arrived just before the connection ended. (#255)
+- Fixes events holding many `<`, `>` or `&` growing past a client's read limit: relays and clients now send these characters unescaped. (#255)
 - Fixes `nip46.ParseNostrconnect` rejecting valid URIs and dropping `perms` and all relays but the first. (#42)
 - Fixes `nip98` treating an anti-replay `nonce` tag as proof of work. (#51)
 - Fixes the BOLT11 decoder in `nip57` overflowing on a huge amount and accepting an invoice with two payment hashes. (#140, #220)
