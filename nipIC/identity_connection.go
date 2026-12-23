@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/utils"
 )
@@ -22,6 +23,7 @@ type AttestationRef struct {
 // IdentityConnection is a parsed and validated Kind 35521 event. On its own it
 // is an unverified claim: see Evaluate.
 type IdentityConnection struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	ConnectionKey ConnectionKey
 	Platform      WebIdentity

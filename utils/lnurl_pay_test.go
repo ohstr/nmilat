@@ -215,3 +215,35 @@ func TestPayResponseChecks(t *testing.T) {
 		}
 	}
 }
+
+// A redirect may not leave HTTPS, where anybody on the way could swap the
+// invoice; the client's own redirect rule still applies.
+func TestLNURLRefusesARedirectToHTTP(t *testing.T) {
+	target := "http://plain.example/x"
+	var asked []string
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		asked = append(asked, req.URL.String())
+		if len(asked) > 1 {
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: req}, nil
+		}
+		return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {target}}, Body: http.NoBody, Request: req}, nil
+	})}
+	var le *LNURLError
+	_, err := FetchPayResponse(context.Background(), client, "alice@example.com")
+	if !errors.As(err, &le) || errors.Is(err, ErrLNURLUnreachable) || len(asked) != 1 {
+		t.Fatalf("%v after %q", err, asked)
+	}
+
+	asked, target = nil, "https://other.example/x"
+	_, _ = FetchPayResponse(context.Background(), client, "alice@example.com")
+	if len(asked) != 2 {
+		t.Fatalf("an https redirect was not followed: %q", asked)
+	}
+
+	asked = nil
+	own := errors.New("no redirects here")
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return own }
+	if _, err := FetchPayResponse(context.Background(), client, "alice@example.com"); !errors.Is(err, own) || len(asked) != 1 {
+		t.Fatalf("the client's rule: %v after %q", err, asked)
+	}
+}

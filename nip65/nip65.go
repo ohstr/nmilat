@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 )
 
@@ -37,6 +38,7 @@ type RelayEntry struct {
 
 // RelayList is a parsed kind:10002 relay list event.
 type RelayList struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Relays []RelayEntry
 }

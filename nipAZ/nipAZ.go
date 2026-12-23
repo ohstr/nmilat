@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/nip57"
 	"github.com/ohstr/nmilat/nipIC"
@@ -341,6 +342,7 @@ func checkZapSplitTag(tag []string) error {
 // AltZapRequest is a parsed and validated AltZap request event (kind 9520
 // or 9523).
 type AltZapRequest struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Relays    []string
 	Amount    int64
@@ -614,6 +616,7 @@ func SupportsAltZap(pr utils.PayResponse) (chains []Chain, ok bool) {
 
 // AltZapReceipt is a parsed and validated AltZap receipt event (kind 9521).
 type AltZapReceipt struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Recipient            Identity // p tag
 	Sender               Identity // P tag

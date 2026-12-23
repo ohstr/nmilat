@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 )
 
@@ -15,6 +16,7 @@ const KindLongFormContent = 30023
 
 // Article is a parsed kind:30023 long-form content event.
 type Article struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	// Identifier is the "d" tag: a stable identifier the author reuses
 	// across edits so a new version replaces this article rather than

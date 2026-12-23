@@ -26,6 +26,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 )
 
@@ -49,6 +50,7 @@ var sha256HexRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // BlossomServerList is a parsed kind:10063 server-list event.
 type BlossomServerList struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Servers []string
 }

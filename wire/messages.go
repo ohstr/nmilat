@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/ohstr/nmilat/internal/jsontext"
 	"github.com/ohstr/nmilat/nip01"
 )
 
@@ -40,6 +41,22 @@ func NewPacketError(message string, err error, args ...interface{}) *PacketError
 		Message: message,
 		Origin:  err,
 	}
+}
+
+// plainEvent marshals as nip01.Event does, nil tags as [], but without
+// escaping for HTML: a frame is no longer than the event it carries.
+type plainEvent nip01.Event
+
+func (ev *plainEvent) MarshalJSON() ([]byte, error) {
+	if ev == nil {
+		return []byte("null"), nil
+	}
+	type fields plainEvent
+	f := fields(*ev)
+	if f.Tags == nil {
+		f.Tags = [][]string{}
+	}
+	return jsontext.Marshal(f)
 }
 
 func IsPacketError(err error) bool {
@@ -229,7 +246,7 @@ func (rp *RequestPacket) MarshalJSON() ([]byte, error) {
 		parts = append(parts, filter)
 	}
 
-	return json.Marshal(parts)
+	return jsontext.Marshal(parts)
 }
 
 func (rp *RequestPacket) String() string {
@@ -256,7 +273,7 @@ func (rp *ClosePacket) MarshalJSON() ([]byte, error) {
 	result[0] = "CLOSE"
 	result[1] = rp.SubscriptionID
 
-	return json.Marshal(result)
+	return jsontext.Marshal(result)
 }
 
 func (cp *ClosePacket) String() string {
@@ -278,8 +295,8 @@ type AuthPacket struct {
 func (ap *AuthPacket) MarshalJSON() ([]byte, error) {
 	result := make([]interface{}, 2)
 	result[0] = "AUTH"
-	result[1] = ap.Event
-	return json.Marshal(result)
+	result[1] = (*plainEvent)(ap.Event)
+	return jsontext.Marshal(result)
 }
 
 /////////////////////////////////////////////////////////////////////
@@ -299,7 +316,7 @@ func (cp *CountPacket) MarshalJSON() ([]byte, error) {
 	for _, filter := range cp.Filters.GetAll() {
 		parts = append(parts, filter)
 	}
-	return json.Marshal(parts)
+	return jsontext.Marshal(parts)
 }
 
 /////////////////////////////////////////////////////////////////////
@@ -324,9 +341,9 @@ func (ep *EventPacket) MarshalJSON() ([]byte, error) {
 
 	result := make([]interface{}, 2)
 	result[0] = "EVENT"
-	result[1] = ep.Event
+	result[1] = (*plainEvent)(ep.Event)
 
-	return json.Marshal(result)
+	return jsontext.Marshal(result)
 
 }
 
@@ -345,7 +362,7 @@ type NegOpenPacket struct {
 }
 
 func (p *NegOpenPacket) MarshalJSON() ([]byte, error) {
-	return json.Marshal([]interface{}{"NEG-OPEN", p.SubscriptionID, p.Filter, p.Message})
+	return jsontext.Marshal([]interface{}{"NEG-OPEN", p.SubscriptionID, p.Filter, p.Message})
 }
 
 type NegMsgPacket struct {
@@ -354,7 +371,7 @@ type NegMsgPacket struct {
 }
 
 func (p *NegMsgPacket) MarshalJSON() ([]byte, error) {
-	return json.Marshal([]interface{}{"NEG-MSG", p.SubscriptionID, p.Message})
+	return jsontext.Marshal([]interface{}{"NEG-MSG", p.SubscriptionID, p.Message})
 }
 
 type NegClosePacket struct {
@@ -362,7 +379,7 @@ type NegClosePacket struct {
 }
 
 func (p *NegClosePacket) MarshalJSON() ([]byte, error) {
-	return json.Marshal([]interface{}{"NEG-CLOSE", p.SubscriptionID})
+	return jsontext.Marshal([]interface{}{"NEG-CLOSE", p.SubscriptionID})
 }
 
 type NegErrPacket struct {
@@ -371,7 +388,7 @@ type NegErrPacket struct {
 }
 
 func (p *NegErrPacket) MarshalJSON() ([]byte, error) {
-	return json.Marshal([]interface{}{"NEG-ERR", p.SubscriptionID, p.Code})
+	return jsontext.Marshal([]interface{}{"NEG-ERR", p.SubscriptionID, p.Code})
 }
 
 /////////////////////////////////////////////////////////////////////
@@ -428,7 +445,7 @@ type NoticeSubscriptionResponse struct {
 }
 
 func (nsr *NoticeSubscriptionResponse) MarshalJSON() ([]byte, error) {
-	return json.Marshal([]interface{}{"NOTICE", nsr.Message})
+	return jsontext.Marshal([]interface{}{"NOTICE", nsr.Message})
 }
 
 func (nsr *NoticeSubscriptionResponse) UnmarshalJSON(data []byte) error {
@@ -483,7 +500,7 @@ func (esr *EventSubscriptionResponse) MarshalJSON() ([]byte, error) {
 	}
 
 	// Fallback to struct marshalling
-	return json.Marshal([]interface{}{"EVENT", esr.SubscriptionID, esr.Event})
+	return jsontext.Marshal([]interface{}{"EVENT", esr.SubscriptionID, (*plainEvent)(esr.Event)})
 }
 
 func (esr *EventSubscriptionResponse) UnmarshalJSON(data []byte) error {
@@ -505,7 +522,7 @@ type EOSESubscriptionResponse struct {
 }
 
 func (esr *EOSESubscriptionResponse) MarshalJSON() ([]byte, error) {
-	return json.Marshal([]interface{}{"EOSE", esr.SubscriptionID})
+	return jsontext.Marshal([]interface{}{"EOSE", esr.SubscriptionID})
 }
 
 func (esr *EOSESubscriptionResponse) UnmarshalJSON(data []byte) error {
@@ -527,7 +544,7 @@ type OkSubscriptionResponse struct {
 }
 
 func (osr *OkSubscriptionResponse) MarshalJSON() ([]byte, error) {
-	return json.Marshal([]interface{}{"OK", osr.EventID, osr.Accepted, osr.Message})
+	return jsontext.Marshal([]interface{}{"OK", osr.EventID, osr.Accepted, osr.Message})
 }
 
 func (osr *OkSubscriptionResponse) UnmarshalJSON(data []byte) error {
@@ -550,7 +567,7 @@ type ClosedSubscriptionResponse struct {
 }
 
 func (csr *ClosedSubscriptionResponse) MarshalJSON() ([]byte, error) {
-	return json.Marshal([]interface{}{"CLOSED", csr.SubscriptionID, csr.Message})
+	return jsontext.Marshal([]interface{}{"CLOSED", csr.SubscriptionID, csr.Message})
 }
 
 func (csr *ClosedSubscriptionResponse) UnmarshalJSON(data []byte) error {
@@ -579,7 +596,7 @@ func (csr *CountSubscriptionResponse) MarshalJSON() ([]byte, error) {
 		Count       int64 `json:"count"`
 		Approximate bool  `json:"approximate,omitempty"`
 	}{csr.Count, csr.Approximate}
-	return json.Marshal([]interface{}{"COUNT", csr.SubscriptionID, payload})
+	return jsontext.Marshal([]interface{}{"COUNT", csr.SubscriptionID, payload})
 }
 
 func (csr *CountSubscriptionResponse) UnmarshalJSON(data []byte) error {
@@ -608,7 +625,7 @@ type AuthChallengeResponse struct {
 }
 
 func (acr *AuthChallengeResponse) MarshalJSON() ([]byte, error) {
-	return json.Marshal([]interface{}{
+	return jsontext.Marshal([]interface{}{
 		"AUTH",
 		acr.Challenge,
 	})
@@ -640,7 +657,7 @@ type NegMsgResponse struct {
 }
 
 func (r *NegMsgResponse) MarshalJSON() ([]byte, error) {
-	return json.Marshal([]interface{}{"NEG-MSG", r.SubscriptionID, r.Message})
+	return jsontext.Marshal([]interface{}{"NEG-MSG", r.SubscriptionID, r.Message})
 }
 
 func (r *NegMsgResponse) UnmarshalJSON(data []byte) error {
@@ -666,7 +683,7 @@ type NegErrResponse struct {
 }
 
 func (r *NegErrResponse) MarshalJSON() ([]byte, error) {
-	return json.Marshal([]interface{}{"NEG-ERR", r.SubscriptionID, r.Code})
+	return jsontext.Marshal([]interface{}{"NEG-ERR", r.SubscriptionID, r.Code})
 }
 
 func (r *NegErrResponse) UnmarshalJSON(data []byte) error {

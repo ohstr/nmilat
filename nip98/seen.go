@@ -28,6 +28,11 @@ const (
 // time, so no call stalls on a mass expiry.
 const seenSweepBatch = 256
 
+// seenClockSlack is how many seconds a call's clock may be behind the
+// shard's and still be taken for a call that was overtaken. Further back,
+// the clock itself was set back, and the shard follows it.
+const seenClockSlack = 60
+
 var (
 	// ErrReplayKeyQuota is a pubkey holding its quota of live ids
 	// (SeenConfig.PerKey): that key alone is refused until its ids expire.
@@ -85,6 +90,7 @@ type seenShard struct {
 	buckets map[int64][]seenEntry       // forget second -> the ids recorded to be forgotten then
 	order   secHeap                     // the buckets' seconds
 	sweep   [][]seenEntry               // expired buckets whose ids are still in keys
+	clock   int64                       // the latest second ids were expired at
 	_       [64]byte                    // keeps neighbouring shards' locks off one cache line
 }
 
@@ -168,6 +174,14 @@ func (s *SeenIDs) use(sh *seenShard, key, id string, forgetAt, now time.Time) er
 	nowSec := now.Unix()
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
+	if back := sh.clock - nowSec; back > 0 && back <= seenClockSlack {
+		// Another call read the clock after this one and got here first: an
+		// id forgotten at its time may have been spent, so it is refused.
+		nowSec = sh.clock
+		if forgetSecond(forgetAt) <= nowSec {
+			return ErrReplayed
+		}
+	}
 	s.expire(sh, nowSec)
 	ids := sh.keys[key]
 	if sec, ok := ids[id]; ok && sec > nowSec {
@@ -236,6 +250,9 @@ func (s *SeenIDs) take(sh *seenShard, key string, nowSec int64) error {
 // expire takes every bucket of sh whose second has come off the live
 // count, and deletes up to seenSweepBatch expired ids from its maps.
 func (s *SeenIDs) expire(sh *seenShard, nowSec int64) {
+	if nowSec > sh.clock || sh.clock-nowSec > seenClockSlack {
+		sh.clock = nowSec
+	}
 	for sh.order.Len() > 0 && sh.order[0] <= nowSec {
 		sec := heap.Pop(&sh.order).(int64)
 		b := sh.buckets[sec]

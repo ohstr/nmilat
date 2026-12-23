@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/utils"
 )
@@ -29,6 +30,7 @@ var (
 
 // WebBookmark is a parsed kind:39701 web bookmark event.
 type WebBookmark struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	// DTag is the raw "d" tag value: the bookmarked URL with its
 	// "http://"/"https://" scheme stripped, per spec.

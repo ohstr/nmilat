@@ -135,11 +135,11 @@ func (h *CacheHandler) zapRanking(ctx context.Context, s *Session, rp *wire.Requ
 	if err := event.Sign(s.config.PrivKey); err != nil {
 		return true, fmt.Errorf("failed to sign the zap ranking: %w", err)
 	}
-	eventBytes, err := json.Marshal(event)
+	raw, err := eventBytes(event)
 	if err != nil {
 		return true, err
 	}
-	s.reply(&wire.EventSubscriptionResponse{SubscriptionID: rp.SubscriptionID, EventBytes: eventBytes})
+	s.reply(&wire.EventSubscriptionResponse{SubscriptionID: rp.SubscriptionID, EventBytes: raw})
 	s.reply(&wire.EOSESubscriptionResponse{SubscriptionID: rp.SubscriptionID})
 	s.reply(&wire.ClosedSubscriptionResponse{SubscriptionID: rp.SubscriptionID, Message: "one-shot cache request completed"})
 	return true, nil

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/nip04"
 	"github.com/ohstr/nmilat/nip44"
@@ -42,6 +43,7 @@ func decryptContent(ciphertext, encryption, privKeyHex, pubKeyHex string) (strin
 
 // InfoEvent is the parsed kind:13194 wallet capability advertisement.
 type InfoEvent struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Methods              []string
 	NotificationTypes    []string
@@ -236,6 +238,7 @@ func buildResponseEvent(walletPrivKey, appPubkey string, resp Response, requestE
 
 // ResponseEvent is a parsed kind:23195 response event.
 type ResponseEvent struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Response
 	RequestEventID string // from the "e" tag

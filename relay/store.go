@@ -847,7 +847,7 @@ func (s *EventStore) insertEvent(tx *bolt.Tx, event *nip01.Event) (uint64, error
 	}
 
 	evsidBytes := itob(evsid)
-	eventSerialized, err := json.Marshal(event)
+	eventSerialized, err := eventBytes(event)
 	if err != nil {
 		return 0, err
 	}

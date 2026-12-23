@@ -3,6 +3,7 @@ package nip34
 import (
 	"fmt"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 )
 
@@ -11,6 +12,7 @@ import (
 // order of preference. It's the git-hosting analogue of a NIP-65 relay
 // list or NIP-B7 Blossom server list.
 type GraspServerList struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Servers []string // "g" tag values, in preference order; may be empty
 }

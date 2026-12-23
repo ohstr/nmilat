@@ -138,7 +138,7 @@ type Client struct {
 	// unverified: userPub comes from a saved session (ResumeOffline) and
 	// the signer has not confirmed it yet.
 	unverified bool
-	verifyMu   sync.Mutex // one Verify at a time
+	verifying  chan struct{} // holds a value while a Verify runs: one at a time
 
 	// nostrconnect:// pairing state
 	pairSecret string
@@ -198,6 +198,7 @@ func newClient(signerPub string, relays []string, opts ClientOptions) (*Client, 
 		signerPub:  signerPub,
 		pending:    map[string]*pendingCall{},
 		done:       make(chan struct{}),
+		verifying:  make(chan struct{}, 1),
 		pool:       opts.Pool,
 	}
 	if c.pool == nil {
@@ -217,13 +218,16 @@ func newClient(signerPub string, relays []string, opts ClientOptions) (*Client, 
 // start subscribes to the signer's answers until Close.
 func (c *Client) start() error {
 	c.life, c.stop = context.WithCancel(context.Background())
+	filter := nip01.SubscriptionFilter{
+		Kinds: []int{nip46.KindRequest},
+		Tags:  map[string][]string{"p": {c.clientPub}},
+		Since: uint64(time.Now().Add(-requestLookback).Unix()),
+	}
+	if c.signerPub != "" {
+		filter.Authors = []string{c.signerPub}
+	}
 	sub, err := c.pool.Subscribe(c.life, relayclient.SubscribeRequest{
-		Relays: c.relays,
-		Filters: []nip01.SubscriptionFilter{{
-			Kinds: []int{nip46.KindRequest},
-			Tags:  map[string][]string{"p": {c.clientPub}},
-			Since: uint64(time.Now().Add(-requestLookback).Unix()),
-		}},
+		Relays: c.relays, Filters: []nip01.SubscriptionFilter{filter},
 	})
 	if err != nil {
 		c.stop()
@@ -355,10 +359,26 @@ func ResumeOffline(s Session, opts ClientOptions) (*Client, error) {
 // Resume or a pairing is verified already; one from ResumeOffline verifies
 // on its first call that needs it, or here.
 func (c *Client) Verify(ctx context.Context) error {
-	c.verifyMu.Lock()
-	defer c.verifyMu.Unlock()
+	if err := c.lockVerify(ctx); err != nil {
+		return err
+	}
+	defer c.unlockVerify()
 	return c.verify(ctx)
 }
+
+// lockVerify waits for a Verify that is running, until ctx ends.
+func (c *Client) lockVerify(ctx context.Context) error {
+	select {
+	case c.verifying <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("%w (%w)", ctx.Err(), relayclient.ErrNotSent)
+	case <-c.done:
+		return ErrClosed
+	}
+}
+
+func (c *Client) unlockVerify() { <-c.verifying }
 
 func (c *Client) verify(ctx context.Context) error {
 	res, err := c.Call(ctx, nip46.MethodGetPublicKey)
@@ -447,12 +467,9 @@ func NewPairing(relays []string, opts ClientOptions) (*Pairing, error) {
 	}
 	// The signer's answer is ephemeral: show the URI once the relays
 	// registered the subscription that catches it, or after pairingReadyWait.
-	t := time.NewTimer(pairingReadyWait)
-	defer t.Stop()
-	select {
-	case <-c.sub.Ready():
-	case <-t.C:
-	}
+	ctx, cancel := context.WithTimeout(c.life, pairingReadyWait)
+	defer cancel()
+	_ = c.sub.WaitAnyReady(ctx)
 	return &Pairing{c: c, uri: uri}, nil
 }
 
@@ -462,7 +479,8 @@ const pairingReadyWait = 5 * time.Second
 
 // Ready is closed once the pairing's relays registered the subscription
 // that catches the signer's answer (or are down): NewPairing waits for it
-// up to 5s, and the URI is best shown after it.
+// up to 5s, less when only some of them are late, and the URI is best shown
+// after it.
 func (p *Pairing) Ready() <-chan struct{} { return p.c.sub.Ready() }
 
 // URI is the nostrconnect:// string to show.
@@ -491,6 +509,11 @@ func (p *Pairing) Close() error { return p.c.Close() }
 
 // onEvent routes one response to its waiting call.
 func (c *Client) onEvent(ev *nip01.Event) {
+	// Anybody can address the client: only the signer's events are worth a
+	// signature check and a decryption, which may be a remote key's.
+	if signer := c.SignerPubKey(); signer != "" && !strings.EqualFold(ev.PubKey, signer) {
+		return
+	}
 	// A caller's pool may admit unsigned events of its own: check here too.
 	// A kind 24133 answer has no proof-of-work meaning, so a nonce tag on
 	// it is not checked.
@@ -548,7 +571,14 @@ func (c *Client) onEvent(ev *nip01.Event) {
 }
 
 // Call sends one request and waits for its response. An error response
-// comes back as a *nip46.Error.
+// comes back as a *nip46.Error. The request goes to each relay once that
+// relay has registered the client's subscription, so one that is slow does
+// not hold the others.
+//
+// Any other error matches relayclient.ErrNotSent when no relay took the
+// request (with ErrNoRelay, if ctx had not ended) and
+// relayclient.ErrMaybeSent when the signer may have received it, and may
+// have signed or shown the user a prompt.
 func (c *Client) Call(ctx context.Context, method string, params ...string) (string, error) {
 	c.mu.Lock()
 	if c.closed {
@@ -566,16 +596,6 @@ func (c *Client) Call(ctx context.Context, method string, params ...string) (str
 		}
 	}
 
-	// Answers are ephemeral: one a relay gets before it registered the
-	// answer subscription is lost, so nothing goes out before it is Ready.
-	select {
-	case <-c.sub.Ready():
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case <-c.done:
-		return "", ErrClosed
-	}
-
 	ev, id, err := nip46.NewRequestEventWith(ctx, c.key, signer, method, params, c.opts.Encryption)
 	if err != nil {
 		return "", err
@@ -591,38 +611,70 @@ func (c *Client) Call(ctx context.Context, method string, params ...string) (str
 		c.mu.Unlock()
 	}()
 
-	// The answer may come before every relay has answered the publication.
-	unsent := make(chan error, 1)
+	published := make(chan []relayclient.PublishResult, 1)
 	go func() {
-		var why []string
-		for _, r := range c.pool.Publish(ctx, c.relays, ev) {
-			if r.Outcome.Stored() {
-				return
-			}
-			why = append(why, r.Relay+": "+r.Reason)
-		}
-		unsent <- fmt.Errorf("%w: %s", ErrNoRelay, strings.Join(why, "; "))
+		pctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(c.life, cancel)() // Close ends it
+		published <- c.sub.Publish(pctx, ev)
 	}()
-
-	select {
-	case err := <-unsent:
-		return "", err
-	case resp := <-ch:
-		if resp.Error != "" {
-			return "", nip46.ParseError(resp.Error)
+	settled := published // nil once the results are in
+	var results []relayclient.PublishResult
+	// ended is cause with what is known of the publication by then.
+	ended := func(cause error) error {
+		if settled != nil {
+			t := time.NewTimer(publishSettle)
+			defer t.Stop()
+			select {
+			case results = <-settled:
+			case <-t.C:
+				return fmt.Errorf("%w (%w)", cause, relayclient.ErrMaybeSent)
+			}
 		}
-		return resp.Result, nil
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case <-c.done:
-		return "", ErrClosed
+		if relayclient.MaybeSent(results) {
+			return fmt.Errorf("%w (%w)", cause, relayclient.ErrMaybeSent)
+		}
+		return fmt.Errorf("%w (%w)", cause, relayclient.ErrNotSent)
+	}
+
+	for {
+		select {
+		case results = <-settled:
+			settled = nil
+			if relayclient.MaybeSent(results) {
+				continue // the answer may come yet
+			}
+			if err := ctx.Err(); err != nil {
+				return "", ended(err)
+			}
+			var why []string
+			for _, r := range results {
+				why = append(why, r.Relay+": "+r.Reason)
+			}
+			return "", ended(fmt.Errorf("%w: %s", ErrNoRelay, strings.Join(why, "; ")))
+		case resp := <-ch:
+			if resp.Error != "" {
+				return "", nip46.ParseError(resp.Error)
+			}
+			return resp.Result, nil
+		case <-ctx.Done():
+			return "", ended(ctx.Err())
+		case <-c.done:
+			return "", ended(ErrClosed)
+		}
 	}
 }
 
+// publishSettle is how long a call that ended waits to learn whether its
+// request had gone out.
+const publishSettle = time.Second
+
 // verifyOnce runs Verify unless a concurrent call already did.
 func (c *Client) verifyOnce(ctx context.Context) error {
-	c.verifyMu.Lock()
-	defer c.verifyMu.Unlock()
+	if err := c.lockVerify(ctx); err != nil {
+		return err
+	}
+	defer c.unlockVerify()
 	c.mu.Lock()
 	unverified := c.unverified
 	c.mu.Unlock()

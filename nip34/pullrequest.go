@@ -3,6 +3,7 @@ package nip34
 import (
 	"fmt"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/utils"
 )
@@ -10,6 +11,7 @@ import (
 // PullRequest is a parsed kind:1618 pull request event. Content holds
 // markdown text describing the change.
 type PullRequest struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	RepoAddress          string   // "a" tag; SHOULD be set, not required
 	EarliestUniqueCommit string   // "r" tag
@@ -190,6 +192,7 @@ func NewPullRequest(p PullRequestParams) (*nip01.Event, error) {
 // PullRequestUpdate is a parsed kind:1619 pull request update event,
 // changing the tip of a referenced PR.
 type PullRequestUpdate struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	RepoAddress          string
 	EarliestUniqueCommit string

@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/utils"
 )
@@ -33,6 +34,7 @@ type UpstreamFork struct {
 // RepositoryAnnouncement is a parsed kind:30617 repository announcement
 // event, an addressable event (see nip33) keyed by Identifier.
 type RepositoryAnnouncement struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Identifier  string // "d" tag; the only required tag per the spec
 	Name        string
@@ -234,6 +236,7 @@ type Ref struct {
 // addressable event (see nip33) keyed by Identifier. It's an optional
 // source of truth for the state of branches and tags in a repository.
 type RepositoryState struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Identifier string // "d" tag; matches the corresponding announcement's Identifier
 	Refs       []Ref

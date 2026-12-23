@@ -531,3 +531,36 @@ func highS(t *testing.T, s string) string {
 	}
 	return out
 }
+
+// An invoice has a bech32 checksum: with bech32m's it is refused.
+func TestDecodeRefusesBech32m(t *testing.T) {
+	s, _ := testInvoice(t, specKey(t), nil)
+	hrp, words, err := bech32.DecodeNoLimit(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := bech32.EncodeM(hrp, words)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range []string{m, strings.ToUpper(m)} {
+		if _, err := Decode(in); !errors.Is(err, ErrInvoice) {
+			t.Errorf("Decode(%q) = %v", in, err)
+		}
+	}
+}
+
+// A known prefix with a multiplier and no digits is a broken amount, not an
+// amountless invoice of another currency.
+func TestParseHRPRefusesAMultiplierWithoutDigits(t *testing.T) {
+	for _, hrp := range []string{"lnbcu", "lnbcm", "LNTBN", "lnbcrtp", "lnfcu"} {
+		if p, msat, err := ParseHRP(hrp); !errors.Is(err, ErrAmount) {
+			t.Errorf("ParseHRP(%q) = %q %d %v", hrp, p, msat, err)
+		}
+	}
+	for _, hrp := range []string{"lnbc", "lntbs", "lnxyzm"} { // no amount, one of them another chain's
+		if p, msat, err := ParseHRP(hrp); err != nil || p != hrp || msat != 0 {
+			t.Errorf("ParseHRP(%q) = %q %d %v", hrp, p, msat, err)
+		}
+	}
+}

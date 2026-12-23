@@ -67,31 +67,42 @@ func NewPoolNWCClient(pool *SharedPool, key keys.Sealer, walletPubkey string, re
 	if encryption != nip47.EncryptionNIP04 && encryption != nip47.EncryptionNIP44V2 {
 		return nil, fmt.Errorf("unsupported encryption %q, must be %q or %q", encryption, nip47.EncryptionNIP04, nip47.EncryptionNIP44V2)
 	}
-	good, bad := normalizeRelays(relays)
+	good, bad := relayAddrs(relays)
 	if len(bad) > 0 {
 		return nil, fmt.Errorf("nwc: not relay URLs: %q", bad)
 	}
 	if len(good) == 0 {
 		return nil, errors.New("nwc: no relay")
 	}
-	return &PoolNWCClient{pool: pool, key: key, wallet: strings.ToLower(walletPubkey), relays: good, encryption: encryption}, nil
+	keys := make([]string, len(good))
+	for i, a := range good {
+		keys[i] = a.key
+	}
+	return &PoolNWCClient{pool: pool, key: key, wallet: strings.ToLower(walletPubkey), relays: keys, encryption: encryption}, nil
 }
 
 // Call sends method with params and returns the wallet's response as it is:
-// a decline is in resp.Error, not an error. It returns when the first
-// response signed by the wallet arrives, when no relay takes the request
-// (the outcome of each is in the error), or when ctx ends.
+// a decline is in resp.Error, not an error. The request goes to each relay
+// once that relay has registered the subscription for the answer
+// (Subscription.Publish), so a relay that is slow, or never says so, does
+// not hold the others. Call returns when the first response signed by the
+// wallet arrives, when no relay took the request (the outcome of each is in
+// the error), or when ctx ends.
+//
+// An error matches ErrNotSent when the request reached nobody and
+// ErrMaybeSent when the wallet may have received it: then a payment may have
+// been made, and the caller looks it up (lookup_invoice, or the same
+// payment hash) rather than sending it again.
 func (c *PoolNWCClient) Call(ctx context.Context, method string, params any, opts ...nip47.RequestOption) (*nip47.ResponseEvent, error) {
 	if c.now != nil {
 		opts = append([]nip47.RequestOption{nip47.WithNow(c.now)}, opts...)
 	}
 	req, err := nip47.NewRequestEventWith(ctx, c.key, c.wallet, method, params, c.encryption, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("build request: %w", err)
+		return nil, notSent(fmt.Errorf("build request: %w", err))
 	}
 	sub, err := c.pool.Subscribe(ctx, SubscribeRequest{
-		Relays:    c.relays,
-		WaitReady: true, // the wallet's answers are ephemeral
+		Relays: c.relays,
 		Filters: []nip01.SubscriptionFilter{{
 			Kinds:   []int{nip47.KindNWCResponse},
 			Authors: []string{c.wallet},
@@ -99,32 +110,39 @@ func (c *PoolNWCClient) Call(ctx context.Context, method string, params any, opt
 		}},
 	})
 	if err != nil {
-		return nil, err
+		return nil, notSent(err)
 	}
 	defer sub.Close()
 
-	// The subscription is Ready: every relay registered it, so the answer,
-	// ephemeral, cannot come before it.
-	unsent := make(chan error, 1)
-	go func() {
-		var why []string
-		for _, r := range c.pool.Publish(ctx, c.relays, req) {
-			if r.Outcome.Stored() {
-				return
+	published := make(chan []PublishResult, 1)
+	go func() { published <- sub.Publish(ctx, req) }()
+	settled := published // nil once the results are in
+	var results []PublishResult
+	// ended is cause marked with what is known of the publication by then.
+	ended := func(cause error) error {
+		if settled != nil {
+			t := time.NewTimer(publishSettle)
+			defer t.Stop()
+			select {
+			case results = <-settled:
+			case <-t.C:
+				return maybeSent(cause)
 			}
-			why = append(why, r.Relay+": "+r.Reason)
 		}
-		unsent <- fmt.Errorf("nwc: no relay took the request (%s)", strings.Join(why, "; "))
-	}()
+		if MaybeSent(results) {
+			return maybeSent(cause)
+		}
+		return notSent(cause)
+	}
 
 	for {
 		select {
 		case re, ok := <-sub.Events():
 			if !ok {
 				if err := ctx.Err(); err != nil {
-					return nil, err
+					return nil, ended(err)
 				}
-				return nil, ErrPoolClosed
+				return nil, ended(ErrPoolClosed)
 			}
 			if re.Event.PubKey != c.wallet {
 				continue
@@ -134,13 +152,30 @@ func (c *PoolNWCClient) Call(ctx context.Context, method string, params any, opt
 				continue // not an answer to this request, or not for this key
 			}
 			return resp, nil
-		case err := <-unsent:
-			return nil, err
+		case results = <-settled:
+			settled = nil
+			if MaybeSent(results) {
+				continue // a relay without an OK may have passed it on: wait for the answer
+			}
+			var why []string
+			for _, r := range results {
+				why = append(why, r.Relay+": "+r.Reason)
+			}
+			cause := fmt.Errorf("nwc: no relay took the request (%s)", strings.Join(why, "; "))
+			if err := ctx.Err(); err != nil {
+				cause = fmt.Errorf("%w: %w", err, cause)
+			}
+			return nil, notSent(cause)
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, ended(ctx.Err())
 		}
 	}
 }
+
+// publishSettle is how long a call that ended waits to learn whether its
+// request had gone out; the publication ends with the same ctx, so it is
+// normally there at once.
+const publishSettle = time.Second
 
 // CallInto is Call decoding the result into out (a pointer, or nil to
 // discard it); a wallet decline is a *WalletError.
@@ -164,11 +199,12 @@ func (c *PoolNWCClient) CallInto(ctx context.Context, method string, params, out
 // Notifications subscribes to the wallet's notifications to this key (kind
 // 23197, and legacy 23196) from now on, through the pool: like the pool's
 // subscriptions, it resumes after a reconnection, delivers in order and
-// waits for a slow reader. The channel closes when ctx ends.
+// waits for a slow reader. It returns once the relays have registered the
+// subscription, without waiting long for one that does not say so
+// (Subscription.WaitAnyReady). The channel closes when ctx ends.
 func (c *PoolNWCClient) Notifications(ctx context.Context) (<-chan *nip47.Notification, error) {
 	sub, err := c.pool.Subscribe(ctx, SubscribeRequest{
-		Relays:    c.relays,
-		WaitReady: true, // the wallet's answers are ephemeral
+		Relays: c.relays,
 		Filters: []nip01.SubscriptionFilter{{
 			Kinds:   []int{nip47.KindNWCNotification, nip47.KindNWCLegacyNotification},
 			Authors: []string{c.wallet},
@@ -177,6 +213,11 @@ func (c *PoolNWCClient) Notifications(ctx context.Context) (<-chan *nip47.Notifi
 		}},
 	})
 	if err != nil {
+		return nil, err
+	}
+	// Notifications are ephemeral: those after this returns are caught.
+	if err := sub.WaitAnyReady(ctx); err != nil {
+		sub.Close()
 		return nil, err
 	}
 	out := make(chan *nip47.Notification)

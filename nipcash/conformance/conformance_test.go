@@ -204,11 +204,18 @@ func (h ledgerHub) InjectFault(t testing.TB, f conformance.Fault) {
 func TestAgainstFakeWithdrawLedger(t *testing.T) {
 	var only []string
 	for _, id := range conformance.IDs() {
-		if strings.HasPrefix(id, "CT-WD") || id == "CT-STAT-13" || id == "CT-ENV-16" || id == "CT-SCOPE-05" {
+		if strings.HasPrefix(id, "CT-WD") || id == "CT-STAT-13" || id == "CT-SCOPE-05" {
 			only = append(only, id)
 		}
 	}
 	conformance.Run(t, newLedgerHub(t, nil), conformance.Options{Only: only})
+}
+
+// TestAgainstFakeWithdrawLedgerItemShapes runs CT-ENV-16 on a Hub of its own:
+// the fake's clock stands still while proofs are dated by the wall clock, so a
+// Hub that served the other cases on a slow machine takes them for future ones.
+func TestAgainstFakeWithdrawLedgerItemShapes(t *testing.T) {
+	conformance.Run(t, newLedgerHub(t, nil), conformance.Options{Only: []string{"CT-ENV-16"}})
 }
 
 // TestAgainstFakeWithdrawLedgerUnbounded runs the cases reading the terms

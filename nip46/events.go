@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/nip04"
 	"github.com/ohstr/nmilat/nip44"
@@ -41,6 +42,7 @@ func decryptContent(ciphertext, encryption, privKeyHex, pubKeyHex string) (strin
 
 // RequestEvent is a parsed kind:24133 request event.
 type RequestEvent struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Request
 }
@@ -136,6 +138,7 @@ func ParseRequestEventAs(event *nip01.Event, recipientPrivKey, encryption string
 
 // ResponseEvent is a parsed kind:24133 response event.
 type ResponseEvent struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Response
 }
