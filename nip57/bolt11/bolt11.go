@@ -272,6 +272,11 @@ func DecodeWith(s string, o Options) (*Invoice, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvoice, err)
 	}
+	// DecodeNoLimit takes the bech32m checksum of BIP350 too; an invoice's
+	// is bech32's, and no other reader would take one with it.
+	if b32, err := bech32.Encode(hrp, words); err != nil || !strings.EqualFold(b32, s) {
+		return nil, fmt.Errorf("%w: not a bech32 checksum", ErrInvoice)
+	}
 	prefix, msat, err := ParseHRP(hrp)
 	if err != nil {
 		return nil, err
@@ -463,7 +468,9 @@ func checkSignature(inv *Invoice, hrp string, data, sigWords []byte, payee *secp
 }
 
 // ParseHRP splits a human-readable part into its prefix ("ln" and the
-// currency) and amount in millisatoshi (0 when it has none).
+// currency) and amount in millisatoshi (0 when it has none). A prefix of
+// Networks followed by a multiplier alone ("lnbcu") is an amount without
+// digits, ErrAmount, not another currency.
 func ParseHRP(hrp string) (prefix string, amountMsat int64, err error) {
 	hrp = strings.ToLower(hrp)
 	if !strings.HasPrefix(hrp, "ln") {
@@ -479,7 +486,15 @@ func ParseHRP(hrp string) (prefix string, amountMsat int64, err error) {
 	if amountMsat, err = ParseAmount(hrp[i:]); err != nil {
 		return "", 0, err
 	}
+	if _, ok := multipliers[hrp[i-1]]; ok && i == len(hrp) && !listed(hrp) && listed(hrp[:i-1]) {
+		return "", 0, fmt.Errorf("%w: %q", ErrAmount, hrp[i-1:])
+	}
 	return hrp[:i], amountMsat, nil
+}
+
+// listed reports whether prefix is one of Networks.
+func listed(prefix string) bool {
+	return slices.ContainsFunc(Networks, func(n NetworkPrefix) bool { return n.Prefix == prefix })
 }
 
 // multipliers are pico-units per unit for each multiplier letter.

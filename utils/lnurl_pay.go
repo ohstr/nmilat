@@ -138,8 +138,12 @@ func getLNURL(ctx context.Context, client *http.Client, endpoint string, callbac
 		return nil, &LNURLError{Reason: "bad request URL", Err: err, callback: callback}
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := client.Do(req)
+	resp, err := lnurlClient(client).Do(req)
 	if err != nil {
+		var refused *LNURLError
+		if errors.As(err, &refused) {
+			return nil, &LNURLError{Reason: "redirected: " + refused.Reason, Err: err, callback: callback}
+		}
 		var dns *net.DNSError
 		if errors.As(err, &dns) && dns.IsNotFound {
 			return nil, &LNURLError{Reason: "no such host " + dns.Name, Err: err, callback: callback}
@@ -163,6 +167,27 @@ func getLNURL(ctx context.Context, client *http.Client, endpoint string, callbac
 		return nil, &LNURLError{Reason: reason, callback: callback}
 	}
 	return body, nil
+}
+
+// lnurlClient is client refusing a redirect to a URL that LUD-01 does not
+// allow for the service itself, such as from https to http, where anybody on
+// the way could change the invoice. The client's own CheckRedirect still
+// applies, or net/http's limit of 10 redirects.
+func lnurlClient(client *http.Client) *http.Client {
+	c := *client
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if _, err := CheckLNURLServiceURL(req.URL.String()); err != nil {
+			return err
+		}
+		if client.CheckRedirect != nil {
+			return client.CheckRedirect(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &c
 }
 
 // lnurlReason is the reason of a LUD-06 {"status":"ERROR"} answer, or "".

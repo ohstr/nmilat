@@ -181,3 +181,30 @@ func TestVerify_SeenQuotaPerPubkey(t *testing.T) {
 		}
 	}
 }
+
+// A call that read the clock just before a second ended, and gets to the
+// cache after one that read it after, does not bring back an id forgotten in
+// between.
+func TestSeenIDs_OvertakenCallCannotReplay(t *testing.T) {
+	s := NewSeenIDsWith(SeenConfig{Shards: 1})
+	created := fixedNow
+	forget := created.Add(DefaultWindow + time.Second)
+	if err := s.UseKey("k", "id", forget, created); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UseKey("k2", "other", forget.Add(time.Minute), forget); err != nil {
+		t.Fatal(err)
+	}
+	behind := forget.Add(-time.Second) // "id" still passes the window here
+	if err := s.UseKey("k", "id", forget, behind); !errors.Is(err, ErrReplayed) {
+		t.Fatalf("a replay by an overtaken call: %v", err)
+	}
+	if err := s.UseKey("k", "new", behind.Add(DefaultWindow), behind); err != nil {
+		t.Fatalf("a new id by an overtaken call: %v", err)
+	}
+	// A clock set back is followed, not refused until it catches up.
+	back := created.Add(-time.Hour)
+	if err := s.UseKey("k", "after the step", back.Add(time.Second), back); err != nil {
+		t.Fatalf("after the clock was set back: %v", err)
+	}
+}
