@@ -95,6 +95,11 @@ type Server struct {
 	// step (connect, logout) in flight, serializing that client's steps.
 	clientMu    sync.Mutex
 	clientLocks map[string]*clientLock
+
+	// kept are the requests whose answers are kept, oldest at keptNext.
+	keptMu   sync.Mutex
+	kept     [keptAnswers]*servedRequest
+	keptNext int
 }
 
 var builtinMethods = map[string]bool{
@@ -342,13 +347,29 @@ func (s *Server) handleEvent(conn *relayclient.Connection, ev *nip01.Event) {
 		return
 	}
 
-	// One request reaches every relay the app publishes to: answer it once.
-	if !s.seen.add(strings.ToLower(req.PubKey), req.RequestID) {
+	if len(req.RequestID) > maxRequestID {
+		s.cfg.Logf("dropped a request from %s with an id of %d bytes", short(ev.PubKey), len(req.RequestID))
 		return
 	}
 
+	// One request reaches every relay the app publishes to: decide it once,
+	// and answer on each relay that brought it, however late.
 	ctx := s.lifeCtx()
+	client := strings.ToLower(req.PubKey)
+	fresh := s.seen.add(client, req.RequestID)
+	served := s.seen.get(client, req.RequestID)
+	if served == nil { // forgotten already, under a flood of requests
+		return
+	}
+	missed := served.join(conn)
+	if !fresh {
+		if missed != nil {
+			conn.Send(missed)
+		}
+		return
+	}
 	if s.cfg.Silent != nil && s.cfg.Silent(s.newCall(req, encryption)) {
+		served.forget()
 		return
 	}
 	sendAuth := func(ctx context.Context, call *Call, authURL string, check bool) error {
@@ -363,7 +384,7 @@ func (s *Server) handleEvent(conn *relayclient.Connection, ev *nip01.Event) {
 		if err := ev.Sign(s.transportKey); err != nil {
 			return err
 		}
-		if !conn.Send(ev) {
+		if !s.sendOn(ctx, served.say(ev), ev) {
 			return fmt.Errorf("%w: %s closed", ErrNoRelay, conn.Relay())
 		}
 		return nil
@@ -371,6 +392,7 @@ func (s *Server) handleEvent(conn *relayclient.Connection, ev *nip01.Event) {
 	resp, call, err := s.handle(ctx, req, encryption, sendAuth)
 	if err != nil {
 		s.cfg.Logf("could not build a response to %s", req.RequestID)
+		served.forget()
 		return
 	}
 	if s.cfg.Delay != nil {
@@ -384,7 +406,9 @@ func (s *Server) handleEvent(conn *relayclient.Connection, ev *nip01.Event) {
 			}
 		}
 	}
-	if !conn.Send(resp) {
+	conns := served.say(resp)
+	s.keepAnswer(served, resp)
+	if !s.sendOn(ctx, conns, resp) {
 		s.cfg.Logf("relay %s: closed before the response to %s went out", conn.Relay(), req.RequestID)
 	}
 }
@@ -670,38 +694,4 @@ func short(s string) string {
 		return s
 	}
 	return s[:8]
-}
-
-// seenRequestsSize is how many relay requests the server remembers to
-// answer each once.
-const seenRequestsSize = 10_000
-
-// seenRequests is a bounded set of (client, request id): the oldest is
-// forgotten first.
-type seenRequests struct {
-	mu   sync.Mutex
-	set  map[string]struct{}
-	ring []string
-	next int
-}
-
-func newSeenRequests(size int) *seenRequests {
-	return &seenRequests{set: map[string]struct{}{}, ring: make([]string, size)}
-}
-
-// add records client's request id and reports whether it was new.
-func (s *seenRequests) add(client, id string) bool {
-	key := client + "\x00" + id
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.set[key]; ok {
-		return false
-	}
-	if old := s.ring[s.next]; old != "" {
-		delete(s.set, old)
-	}
-	s.ring[s.next] = key
-	s.set[key] = struct{}{}
-	s.next = (s.next + 1) % len(s.ring)
-	return true
 }

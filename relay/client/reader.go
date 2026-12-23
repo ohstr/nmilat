@@ -21,7 +21,7 @@ func ReadEventsFromRelay(parent context.Context, relayURL *url.URL, filters *nip
 	}
 	defer conn.Close()
 
-	_, eventsCh, _ := conn.Subscribe(filters)
+	subID, eventsCh, _ := conn.Subscribe(filters)
 	var events []*nip01.Event
 
 	for {
@@ -33,7 +33,24 @@ func ReadEventsFromRelay(parent context.Context, relayURL *url.URL, filters *nip
 			events = append(events, ev.Event)
 
 		case err := <-conn.errors:
-			return nil, err
+			if wire.IsPacketError(err) {
+				return nil, err
+			}
+			// The relay may have sent everything, EOSE included, before it
+			// closed: then the answer is complete.
+			complete := false
+			conn.drain(func(res wire.SubscriptionResponse) {
+				if m, ok := res.(*wire.EOSESubscriptionResponse); ok && m.SubscriptionID == subID {
+					complete = true
+				}
+			})
+			if !complete {
+				return nil, err
+			}
+			for ev := range eventsCh {
+				events = append(events, ev.Event)
+			}
+			return events, nil
 
 		case <-ctx.Done():
 			// Without this case, a relay that accepts the REQ but never

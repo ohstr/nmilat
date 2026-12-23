@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"time"
 
@@ -53,6 +52,20 @@ func (p *Pool) serve(ctx context.Context, key string, conn *Connection) {
 		defer t.Stop()
 		resync = t.C
 	}
+	// last takes the live events a connection that ended had already read.
+	// An unfinished page is not: the next connection asks for it again.
+	last := func() {
+		conn.drain(func(msg wire.SubscriptionResponse) {
+			switch m := msg.(type) {
+			case *wire.EventSubscriptionResponse:
+				s.event(m)
+			case *wire.EOSESubscriptionResponse:
+				if m.SubscriptionID != "" && m.SubscriptionID == s.liveID {
+					s.liveReady = true
+				}
+			}
+		})
+	}
 	backoff := time.Second
 	var retry <-chan time.Time
 	// authed fires when a handshake still pending settles; a success then
@@ -67,13 +80,15 @@ func (p *Pool) serve(ctx context.Context, key string, conn *Connection) {
 		case <-ctx.Done():
 			return
 		case <-conn.Closed():
+			last()
 			return
 		case err, ok := <-conn.Errors():
 			if !ok {
 				return
 			}
 			p.cfg.Logf("relay %s: %v", key, err)
-			if errors.Is(err, ErrConnectionClosed) {
+			if !wire.IsPacketError(err) {
+				last()
 				return
 			}
 		case <-resync:

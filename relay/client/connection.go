@@ -6,6 +6,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"github.com/ohstr/nmilat/internal/jsontext"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/nip42"
 	"github.com/ohstr/nmilat/wire"
@@ -133,7 +135,21 @@ type ConnectionConfig struct {
 	// inflated message as well as the compressed frames, so a deflate bomb
 	// ends the connection like any oversized message.
 	EnableCompression bool
+
+	// skipLargeEvents reads past an EVENT over the read limit, up to
+	// skipFactor times it, and hands on a *skippedEvent in its place, where
+	// the connection would end: SharedPool sets it, since a stored event it
+	// cannot read would otherwise end every connection that asks for it.
+	// Any other message over the limit still ends the connection.
+	skipLargeEvents bool
 }
+
+// skipFactor bounds, in read limits, an event read past.
+const skipFactor = 16
+
+// skippedEvent stands for an event over the read limit, on a connection
+// with skipLargeEvents.
+type skippedEvent struct{ subID string }
 
 // ReadLimit is the largest message a connection made with cfg reads: see
 // MaxMessageBytes and RelayMaxMessageLength.
@@ -223,8 +239,38 @@ func DefaultConnectionConfig() *ConnectionConfig {
 // typed channel — this is a broadcast, not a competing consumer, so
 // registering a subscription never steals messages away from Read().
 type subDispatch struct {
+	mu     sync.Mutex // held to send on events and to close it
+	closed bool
 	events chan *wire.EventSubscriptionResponse
 	done   chan struct{}
+}
+
+// send hands m over, waiting for room until stop closes.
+func (sd *subDispatch) send(m *wire.EventSubscriptionResponse, stop <-chan interface{}) {
+	sd.mu.Lock()
+	defer sd.mu.Unlock()
+	if sd.closed {
+		return
+	}
+	select {
+	case sd.events <- m: // even when stop closed: the event was read before
+		return
+	default:
+	}
+	select {
+	case sd.events <- m:
+	case <-stop:
+	}
+}
+
+func (sd *subDispatch) close() {
+	sd.mu.Lock()
+	defer sd.mu.Unlock()
+	if !sd.closed {
+		sd.closed = true
+		close(sd.events)
+		close(sd.done)
+	}
 }
 
 type Connection struct {
@@ -235,6 +281,9 @@ type Connection struct {
 
 	closeCh chan interface{}
 	closer  sync.Once
+	// readDone closes when the read loop has ended: nothing more comes on
+	// incoming.
+	readDone chan struct{}
 
 	conn      *websocket.Conn
 	writeMu   sync.Mutex
@@ -290,6 +339,7 @@ func NewConnection(ctx context.Context, relayURL *url.URL, cfg *ConnectionConfig
 		incoming:    make(chan wire.SubscriptionResponse, incomingEventBufferSize),
 		errors:      make(chan error),
 		closeCh:     make(chan interface{}),
+		readDone:    make(chan struct{}),
 		config:      cfg,
 		signer:      configSigner(cfg),
 		subs:        make(map[string]*subDispatch),
@@ -331,7 +381,11 @@ func NewConnection(ctx context.Context, relayURL *url.URL, cfg *ConnectionConfig
 
 	// The frames' own bound. With compression on, readMessage bounds the
 	// inflated message too.
-	c.conn.SetReadLimit(c.readLimit)
+	frames := c.readLimit
+	if cfg.skipLargeEvents {
+		frames *= skipFactor // read past, not kept
+	}
+	c.conn.SetReadLimit(frames)
 	_ = c.conn.SetReadDeadline(time.Now().Add(cfg.PongTimeout))
 	c.conn.SetPongHandler(func(string) error {
 		_ = c.conn.SetReadDeadline(time.Now().Add(cfg.PongTimeout))
@@ -348,6 +402,7 @@ func (c *Connection) handle(parent context.Context) {
 
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	defer close(c.readDone)
 	// The read loop ends only on a dead connection, once it has reported
 	// why.
 	defer c.Close()
@@ -361,7 +416,7 @@ func (c *Connection) handle(parent context.Context) {
 				c.writeMu.Lock()
 				_ = c.conn.SetWriteDeadline(time.Now().Add(c.config.WriteTimeout))
 
-				if err := c.conn.WriteJSON(p); err != nil {
+				if err := c.writePacket(p); err != nil {
 					c.writeMu.Unlock()
 					if errors.Is(err, websocket.ErrCloseSent) {
 						// The read side sent the close (a message over
@@ -431,9 +486,13 @@ func (c *Connection) handle(parent context.Context) {
 		} else {
 			c.dispatch(p.SubscriptionResponse)
 			select {
-			case c.incoming <- p.SubscriptionResponse:
-			case <-c.closeCh:
-			case <-ctx.Done():
+			case c.incoming <- p.SubscriptionResponse: // even once closed: it was read before
+			default:
+				select {
+				case c.incoming <- p.SubscriptionResponse:
+				case <-c.closeCh:
+				case <-ctx.Done():
+				}
 			}
 		}
 		_ = c.conn.SetReadDeadline(time.Now().Add(c.config.PongTimeout))
@@ -454,7 +513,25 @@ func (c *Connection) readMessage(p *wire.ClientPayload) error {
 		return err
 	}
 	lr := &limitedReader{r: r, left: c.readLimit}
-	err = json.NewDecoder(lr).Decode(p)
+	var body io.Reader = lr
+	head := &headWriter{}
+	if c.config.skipLargeEvents {
+		body = io.TeeReader(lr, head)
+	}
+	err = json.NewDecoder(body).Decode(p)
+	if lr.over && c.config.skipLargeEvents {
+		if subID, ok := head.event(); ok {
+			rest := (skipFactor - 1) * c.readLimit
+			n, derr := io.Copy(io.Discard, io.LimitReader(r, rest))
+			if derr != nil && !errors.Is(derr, websocket.ErrReadLimit) {
+				return derr
+			}
+			if derr == nil && n < rest {
+				p.SubscriptionResponse = &skippedEvent{subID: subID}
+				return nil
+			}
+		}
+	}
 	if lr.over {
 		// Gorilla sends 1009 itself only for its own frame limit.
 		// WriteControl may run alongside the writer.
@@ -471,6 +548,64 @@ func (c *Connection) readMessage(p *wire.ClientPayload) error {
 		err = io.ErrUnexpectedEOF
 	}
 	return err
+}
+
+// writePacket writes one packet as JSON that is not escaped for HTML: "&",
+// "<" and ">" go out as they are, so an event is as long here as the relay
+// counts it.
+func (c *Connection) writePacket(p any) error {
+	b, err := jsontext.Marshal(p)
+	if err != nil {
+		return err
+	}
+	return c.conn.WriteMessage(websocket.TextMessage, b)
+}
+
+// drain ends the connection and hands f what had been read from the relay
+// before that and nobody has taken yet.
+func (c *Connection) drain(f func(wire.SubscriptionResponse)) {
+	c.Close()
+	for {
+		select {
+		case m := <-c.incoming:
+			f(m)
+			continue
+		case <-c.readDone:
+		}
+		for {
+			select {
+			case m := <-c.incoming:
+				f(m)
+			default:
+				return
+			}
+		}
+	}
+}
+
+// headWriter keeps the start of a message: enough for an EVENT's
+// subscription id (at most 64 characters, here as long as 256 bytes).
+type headWriter struct{ b []byte }
+
+func (h *headWriter) Write(p []byte) (int, error) {
+	if room := 256 - len(h.b); room > 0 {
+		h.b = append(h.b, p[:min(room, len(p))]...)
+	}
+	return len(p), nil
+}
+
+// event returns the subscription id of an EVENT message.
+func (h *headWriter) event() (string, bool) {
+	d := json.NewDecoder(bytes.NewReader(h.b))
+	if t, err := d.Token(); err != nil || t != json.Delim('[') {
+		return "", false
+	}
+	if t, err := d.Token(); err != nil || t != "EVENT" {
+		return "", false
+	}
+	t, err := d.Token()
+	id, ok := t.(string)
+	return id, ok && err == nil
 }
 
 // limitedReader reads at most left bytes from r and then fails, recording
@@ -580,10 +715,7 @@ func (c *Connection) dispatch(res wire.SubscriptionResponse) {
 		if !ok {
 			return
 		}
-		select {
-		case sd.events <- m:
-		case <-c.closeCh:
-		}
+		sd.send(m, c.closeCh)
 	case *wire.EOSESubscriptionResponse:
 		c.closeSub(m.SubscriptionID)
 	case *wire.ClosedSubscriptionResponse:
@@ -699,8 +831,7 @@ func (c *Connection) closeSub(subID string) {
 	}
 	c.subsMu.Unlock()
 	if ok {
-		close(sd.events)
-		close(sd.done)
+		sd.close()
 	}
 }
 
@@ -768,6 +899,20 @@ func (c *Connection) Publish(ctx context.Context, ev *nip01.Event) (*wire.OkSubs
 	if !c.Send(ev) {
 		return nil, ErrConnectionClosed
 	}
+	// The relay's answer may have been read just before the connection
+	// ended.
+	ended := func(err error) (*wire.OkSubscriptionResponse, error) {
+		var found *wire.OkSubscriptionResponse
+		c.drain(func(res wire.SubscriptionResponse) {
+			if ok, match := res.(*wire.OkSubscriptionResponse); match && ok.EventID == ev.ID && found == nil {
+				found = ok
+			}
+		})
+		if found != nil {
+			return found, nil
+		}
+		return nil, err
+	}
 	for {
 		select {
 		case res, ok := <-c.incoming:
@@ -780,9 +925,12 @@ func (c *Connection) Publish(ctx context.Context, ev *nip01.Event) (*wire.OkSubs
 			// Not the response we're waiting for (a NOTICE, an unrelated
 			// OK, another subscription's EVENT, etc.) — keep waiting.
 		case err := <-c.errors:
-			return nil, err
+			if wire.IsPacketError(err) {
+				return nil, err // the connection goes on
+			}
+			return ended(err)
 		case <-c.closeCh:
-			return nil, ErrConnectionClosed
+			return ended(ErrConnectionClosed)
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -817,8 +965,7 @@ func (c *Connection) Close() {
 		c.subs = make(map[string]*subDispatch)
 		c.subsMu.Unlock()
 		for _, sd := range subs {
-			close(sd.events)
-			close(sd.done)
+			sd.close()
 		}
 	})
 

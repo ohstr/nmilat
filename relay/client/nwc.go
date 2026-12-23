@@ -37,6 +37,10 @@ func (e *WalletError) Error() string {
 // concurrent in-flight calls by subscription ID. Safe for concurrent use by
 // multiple goroutines. Construct with NewNWCClient and release resources
 // with Close when done.
+//
+// A call's error is a *WalletError when the wallet declined, matches
+// ErrNotSent when the request never went out, and ErrMaybeSent when no
+// answer came to one that did.
 type NWCClient struct {
 	conn         *Connection
 	walletPubkey string
@@ -321,42 +325,46 @@ func (c *NWCClient) dispatch() {
 	defer close(c.doneCh)
 	for {
 		select {
-		case msg, ok := <-c.conn.Read():
-			if !ok {
-				c.failAll(ErrConnectionClosed)
-				return
-			}
-			switch m := msg.(type) {
-			case *wire.EventSubscriptionResponse:
-				if c.deliverNotification(m) {
-					continue
-				}
-				c.deliver(m)
-			case *wire.ClosedSubscriptionResponse:
-				c.mu.Lock()
-				if ch, ok := c.notifs[m.SubscriptionID]; ok {
-					delete(c.notifs, m.SubscriptionID)
-					close(ch)
-				}
-				sub, found := c.subs[m.SubscriptionID]
-				c.mu.Unlock()
-				if !found {
-					continue
-				}
-				select {
-				case <-sub.closed:
-					// already closed; ignore a duplicate CLOSED
-				default:
-					sub.reason = m.Message
-					close(sub.closed)
-				}
-			}
+		case msg := <-c.conn.Read():
+			c.receive(msg)
 		case err := <-c.conn.Errors():
+			// An answer read before the connection failed still counts: it
+			// never comes again.
+			c.conn.drain(c.receive)
 			c.failAll(err)
 			return
 		case <-c.conn.Closed():
+			c.conn.drain(c.receive)
 			c.failAll(ErrConnectionClosed)
 			return
+		}
+	}
+}
+
+// receive routes one message to the call or notification channel it is for.
+func (c *NWCClient) receive(msg wire.SubscriptionResponse) {
+	switch m := msg.(type) {
+	case *wire.EventSubscriptionResponse:
+		if !c.deliverNotification(m) {
+			c.deliver(m)
+		}
+	case *wire.ClosedSubscriptionResponse:
+		c.mu.Lock()
+		if ch, ok := c.notifs[m.SubscriptionID]; ok {
+			delete(c.notifs, m.SubscriptionID)
+			close(ch)
+		}
+		sub, found := c.subs[m.SubscriptionID]
+		c.mu.Unlock()
+		if !found {
+			return
+		}
+		select {
+		case <-sub.closed:
+			// already closed; ignore a duplicate CLOSED
+		default:
+			sub.reason = m.Message
+			close(sub.closed)
 		}
 	}
 }
@@ -404,18 +412,20 @@ func (c *NWCClient) dispatchExtra(i int, conn *Connection) {
 		c.mu.Unlock()
 		conn.Close()
 	}()
+	receive := func(msg wire.SubscriptionResponse) {
+		if m, isEvent := msg.(*wire.EventSubscriptionResponse); isEvent {
+			c.deliver(m)
+		}
+	}
 	for {
 		select {
-		case msg, ok := <-conn.Read():
-			if !ok {
-				return
-			}
-			if m, isEvent := msg.(*wire.EventSubscriptionResponse); isEvent {
-				c.deliver(m)
-			}
+		case msg := <-conn.Read():
+			receive(msg)
 		case <-conn.Errors():
+			conn.drain(receive)
 			return
 		case <-conn.Closed():
+			conn.drain(receive)
 			return
 		case <-c.doneCh:
 			return
@@ -634,13 +644,13 @@ type nwcCallState struct {
 func (c *NWCClient) send(ctx context.Context, method string, params any, bufSize int, opts ...nip47.RequestOption) (*nwcCallState, func(), error) {
 	select {
 	case <-ctx.Done():
-		return nil, func() {}, ctx.Err()
+		return nil, func() {}, notSent(ctx.Err())
 	default:
 	}
 
 	subID, sub, err := c.register(bufSize)
 	if err != nil {
-		return nil, func() {}, err
+		return nil, func() {}, notSent(err)
 	}
 	cleanup := func() { c.unregister(subID) }
 
@@ -650,7 +660,7 @@ func (c *NWCClient) send(ctx context.Context, method string, params any, bufSize
 	reqEvent, err := nip47.NewRequestEventWith(ctx, c.key, c.walletPubkey, method, params, c.encryption, opts...)
 	if err != nil {
 		cleanup()
-		return nil, func() {}, fmt.Errorf("build request: %w", err)
+		return nil, func() {}, notSent(fmt.Errorf("build request: %w", err))
 	}
 
 	filters := nip01.NewSubscriptionFilterGroup(
@@ -658,7 +668,7 @@ func (c *NWCClient) send(ctx context.Context, method string, params any, bufSize
 	)
 	if ok := c.conn.SubscribeWithID(subID, filters); !ok {
 		cleanup()
-		return nil, func() {}, ErrConnectionClosed
+		return nil, func() {}, notSent(ErrConnectionClosed)
 	}
 	call := &nwcCallState{subID: subID, sub: sub, filters: filters, req: reqEvent}
 	if keep := PublishFilterFrom(ctx); keep != nil && !keep(reqEvent) {
@@ -666,7 +676,7 @@ func (c *NWCClient) send(ctx context.Context, method string, params any, bufSize
 	}
 	if !c.conn.Send(reqEvent) {
 		cleanup()
-		return nil, func() {}, ErrConnectionClosed
+		return nil, func() {}, notSent(ErrConnectionClosed)
 	}
 	if f := AfterPublishFrom(ctx); f != nil {
 		f()
@@ -718,7 +728,17 @@ func (c *NWCClient) answerWaitFor(ctx context.Context, untried int) time.Duratio
 // signed request on to the next hint (NIP-CASH §Multiple Relay Hints: continue on
 // failure, and never give up while a listed relay is untried); the first answer
 // from any of them is the call's.
+//
+// The request has been sent, so every error matches ErrMaybeSent.
 func (c *NWCClient) waitAnswer(ctx context.Context, call *nwcCallState) (*nip47.ResponseEvent, error) {
+	resp, err := c.awaitAnswer(ctx, call)
+	if err != nil {
+		return nil, maybeSent(err)
+	}
+	return resp, nil
+}
+
+func (c *NWCClient) awaitAnswer(ctx context.Context, call *nwcCallState) (*nip47.ResponseEvent, error) {
 	closed := call.sub.closed
 	var closedErr error
 	sent := false // the call also went to an extra hint
@@ -791,7 +811,16 @@ func (c *NWCClient) drainOrClosedErr(sub *nwcSub) (*nip47.ResponseEvent, error) 
 // same signed request on to the next hint, so the wallet sees one event id and
 // pays each item once; the first answer per id wins. Returns whatever was
 // collected so far alongside a non-nil error on partial completion.
+// That error matches ErrMaybeSent: an item without a response may be paid.
 func (c *NWCClient) waitAll(ctx context.Context, call *nwcCallState, ids []string) (map[string]*nip47.ResponseEvent, error) {
+	got, err := c.awaitAll(ctx, call, ids)
+	if err != nil {
+		err = maybeSent(err)
+	}
+	return got, err
+}
+
+func (c *NWCClient) awaitAll(ctx context.Context, call *nwcCallState, ids []string) (map[string]*nip47.ResponseEvent, error) {
 	want := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
 		want[id] = struct{}{}
@@ -882,7 +911,7 @@ func nwcCall[TResult any](ctx context.Context, c *NWCClient, method string, para
 	var result TResult
 	if len(resp.Result) > 0 {
 		if err := json.Unmarshal(resp.Result, &result); err != nil {
-			return nil, fmt.Errorf("unmarshal %s result: %w", method, err)
+			return nil, maybeSent(fmt.Errorf("unmarshal %s result: %w", method, err))
 		}
 	}
 	return &result, nil
