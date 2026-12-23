@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/utils"
 )
@@ -86,6 +87,7 @@ type JobInput struct {
 
 // JobRequest is a parsed kind 5000-5999 job request event.
 type JobRequest struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Inputs          []JobInput
 	Output          string
@@ -239,6 +241,7 @@ func NewJobRequest(p JobRequestParams) (*nip01.Event, error) {
 
 // JobResult is a parsed kind 6000-6999 job result event.
 type JobResult struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	RequestEventID   string
 	RequestRelayHint string
@@ -349,6 +352,7 @@ func NewJobResult(p JobResultParams) (*nip01.Event, error) {
 
 // JobFeedback is a parsed kind 7000 job feedback event.
 type JobFeedback struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Status           string
 	StatusExtra      string

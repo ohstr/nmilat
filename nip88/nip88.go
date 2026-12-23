@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/utils"
 )
@@ -55,6 +56,7 @@ type PollOption struct {
 
 // Poll is a parsed kind:1068 poll event.
 type Poll struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Question string
 	Options  []PollOption
@@ -161,6 +163,7 @@ func NewPoll(p PollParams) *nip01.Event {
 
 // PollResponse is a parsed kind:1018 vote event.
 type PollResponse struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	PollEventID string
 	OptionIDs   []string

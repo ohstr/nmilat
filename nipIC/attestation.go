@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 )
 
@@ -145,6 +146,7 @@ func NewAttestationRevocation(privateKeyHex, attestationEventID string) (*nip01.
 
 // Attestation is a parsed and validated Kind 35522 event.
 type Attestation struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	ConnectionKey ConnectionKey
 	UserPubkey    string

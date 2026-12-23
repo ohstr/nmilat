@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/ohstr/nmilat/internal/jsontext"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/nip11"
 	"github.com/ohstr/nmilat/nip42"
@@ -558,7 +559,12 @@ func (s *Session) sendPacket(packet wire.SubscriptionResponse) error {
 	}
 
 	start := time.Now()
-	err := s.conn.WriteJSON(packet)
+	// Not WriteJSON, which escapes "&", "<" and ">" for HTML: a frame is no
+	// longer than what it carries.
+	b, err := jsontext.Marshal(packet)
+	if err == nil {
+		err = s.conn.WriteMessage(websocket.TextMessage, b)
+	}
 	elapsed := time.Since(start)
 	s.config.observer().Sent(elapsed, err != nil)
 	if elapsed > slowSendWarnThreshold && err == nil {

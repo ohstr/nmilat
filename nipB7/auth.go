@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/nip40"
 	"github.com/ohstr/nmilat/utils"
@@ -60,6 +61,7 @@ var (
 
 // Authorization is a parsed kind:24242 BUD-11 token.
 type Authorization struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Verb       string
 	Expiration uint64

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/utils"
 )
@@ -23,6 +24,7 @@ type QuotedPatch struct {
 // Status is a parsed kind:1630-1633 status event, setting the status of a
 // root patch, PR, or issue (default status is "Open").
 type Status struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	// Kind mirrors Event.Kind: one of KindStatusOpen/Applied/Closed/Draft.
 	Kind int

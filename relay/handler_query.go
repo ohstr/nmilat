@@ -1,10 +1,10 @@
 package relay
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
-	"strings"
 
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/nip11"
@@ -115,16 +115,18 @@ func (h *queryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Built manually, like wire.EventSubscriptionResponse, to splice in each
 	// event's already-marshaled bytes rather than unmarshal-then-remarshal
 	// every one of them.
-	var b strings.Builder
+	// The stored bytes are not escaped for HTML; a response a browser may
+	// open is.
+	var b bytes.Buffer
 	b.WriteByte('[')
 	for i, raw := range matched {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		b.Write(raw)
+		json.HTMLEscape(&b, raw)
 	}
 	b.WriteByte(']')
-	_, _ = w.Write([]byte(b.String()))
+	_, _ = w.Write(b.Bytes())
 }
 
 // admit runs every check a request passes before its filters are read:

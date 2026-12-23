@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 )
 
@@ -30,6 +31,7 @@ type ReportedBlob struct {
 
 // Report is a parsed kind:1984 BUD-09 blob report.
 type Report struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Blobs []ReportedBlob
 }

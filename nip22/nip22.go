@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/utils"
 )
@@ -97,6 +98,7 @@ type Scope struct {
 
 // Comment is a parsed kind:1111 comment event.
 type Comment struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Root   Scope
 	Parent Scope

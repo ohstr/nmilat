@@ -3,6 +3,7 @@ package nip34
 import (
 	"fmt"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/utils"
 )
@@ -11,6 +12,7 @@ import (
 // bug report, feature request, question, or comment of any kind related to
 // the repository.
 type Issue struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	RepoAddress     string   // "a" tag; SHOULD be set, not required
 	RepositoryOwner string   // "p" tag

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/utils"
 )
@@ -26,6 +27,7 @@ type Committer struct {
 // Patch is a parsed kind:1617 patch event. Content holds the raw
 // `git format-patch` output.
 type Patch struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	// RepoAddress is the "a" tag pointing at the target repository's
 	// announcement ("30617:<owner-pubkey>:<repo-id>"). The spec marks it

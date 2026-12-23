@@ -2,7 +2,6 @@ package relay
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -81,12 +80,12 @@ func (h *MembershipRequestHandler) Handle(ctx context.Context, s *Session, rp *w
 	if err := event.Sign(s.config.PrivKey); err != nil {
 		return true, fmt.Errorf("failed to sign invite response: %w", err)
 	}
-	eventBytes, err := json.Marshal(event)
+	raw, err := eventBytes(event)
 	if err != nil {
 		return true, fmt.Errorf("failed to marshal invite response: %w", err)
 	}
 
-	s.reply(&wire.EventSubscriptionResponse{SubscriptionID: rp.SubscriptionID, EventBytes: eventBytes})
+	s.reply(&wire.EventSubscriptionResponse{SubscriptionID: rp.SubscriptionID, EventBytes: raw})
 	s.reply(&wire.EOSESubscriptionResponse{SubscriptionID: rp.SubscriptionID})
 	s.reply(&wire.ClosedSubscriptionResponse{
 		SubscriptionID: rp.SubscriptionID,

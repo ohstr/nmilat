@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/ohstr/nmilat/internal/eventjson"
 	"github.com/ohstr/nmilat/nip01"
 	"github.com/ohstr/nmilat/utils"
 )
@@ -94,6 +95,7 @@ var (
 
 // ZapRequest is a parsed and validated NIP-57 zap request event (kind 9734).
 type ZapRequest struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Relays     []string
 	Amount     int64  // millisats; 0 if the optional "amount" tag is absent
@@ -233,6 +235,7 @@ func validateZapRequest(event *nip01.Event, expectedAmountMsat int64, policy zap
 
 // ZapReceipt is a parsed and validated NIP-57 zap receipt event (kind 9735).
 type ZapReceipt struct {
+	eventjson.Flatten `json:"-"`
 	*nip01.Event
 	Recipient   string // "p" tag (required)
 	OnBehalfOf  string // "P" tag (optional), mirrored from the zap request
